@@ -153,7 +153,7 @@ impl Default for CloudflareConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MqttSourceConfig {
     pub id: String,
@@ -223,11 +223,31 @@ pub struct CategoryConfig {
 
 pub fn default_message_categories() -> Vec<CategoryConfig> {
     vec![
-        CategoryConfig { id: "agent".to_string(), label: "Agent".to_string(), enabled: true },
-        CategoryConfig { id: "news".to_string(), label: "新闻".to_string(), enabled: true },
-        CategoryConfig { id: "dev".to_string(), label: "开发".to_string(), enabled: true },
-        CategoryConfig { id: "system".to_string(), label: "系统".to_string(), enabled: true },
-        CategoryConfig { id: "custom".to_string(), label: "自定义".to_string(), enabled: true },
+        CategoryConfig {
+            id: "agent".to_string(),
+            label: "Agent".to_string(),
+            enabled: true,
+        },
+        CategoryConfig {
+            id: "news".to_string(),
+            label: "新闻".to_string(),
+            enabled: true,
+        },
+        CategoryConfig {
+            id: "dev".to_string(),
+            label: "开发".to_string(),
+            enabled: true,
+        },
+        CategoryConfig {
+            id: "system".to_string(),
+            label: "系统".to_string(),
+            enabled: true,
+        },
+        CategoryConfig {
+            id: "custom".to_string(),
+            label: "自定义".to_string(),
+            enabled: true,
+        },
     ]
 }
 
@@ -272,7 +292,9 @@ pub struct GhostSettings {
     pub rss_max_items_per_feed: usize,
     pub message_categories: Vec<CategoryConfig>,
     pub mqtt_sources: Vec<MqttSourceConfig>,
-    pub top_panel_mode: String, // "ticker" | "system"
+    pub top_panel_mode: String, // today | ticker | system | inbox
+    pub focus_until: u64,
+    pub compact_list: bool,
     pub okx_tickers: Vec<OkxTickerItemConfig>,
     pub okx_poll_interval_sec: u32,
     pub okx_change_basis: String, // "24h" | "utc8"
@@ -288,7 +310,7 @@ impl Default for GhostSettings {
         Self {
             settings_version: 6,
             theme: "obsidian".to_string(),
-            glass_opacity: 0.74,
+            glass_opacity: 0.9,
             glass_blur: 22,
             accent_color: "#74a9f5".to_string(),
             font_family: "Segoe UI Variable".to_string(),
@@ -324,7 +346,9 @@ impl Default for GhostSettings {
             rss_max_items_per_feed: 5,
             message_categories: default_message_categories(),
             mqtt_sources: vec![default_cf.to_mqtt_source("mqtt_default", "默认 MQTT 源")],
-            top_panel_mode: "ticker".to_string(),
+            top_panel_mode: "today".to_string(),
+            focus_until: 0,
+            compact_list: false,
             okx_tickers: default_okx_tickers(),
             okx_poll_interval_sec: 30,
             okx_change_basis: "24h".to_string(),
@@ -410,6 +434,8 @@ pub struct GhostMessage {
     pub read: bool,
     #[serde(default)]
     pub pinned: bool,
+    #[serde(default)]
+    pub snoozed_until: u64,
     #[serde(default)]
     pub images: Vec<String>,
     #[serde(default)]

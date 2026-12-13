@@ -23,8 +23,11 @@ export const systemState = reactive({
 });
 
 let pollTimer = null;
+let inFlight = false;
 
 export async function refreshSystemMetrics() {
+  if (inFlight) return;
+  inFlight = true;
   try {
     const data = await safeInvoke('get_system_metrics', {}, () => ({
       cpu_usage: 0,
@@ -53,6 +56,8 @@ export async function refreshSystemMetrics() {
   } catch (err) {
     systemState.loading = false;
     systemState.error = String(err || '系统监控读取失败');
+  } finally {
+    inFlight = false;
   }
 }
 

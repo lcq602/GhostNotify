@@ -1,8 +1,11 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import GlassPanel from '../common/GlassPanel.vue';
-import StatusIndicator from '../common/StatusIndicator.vue';
-import IconSvg from '../common/IconSvg.vue';
+import { Pin, Settings, PanelRightClose, EyeOff, Scan, GripVertical } from '@lucide/vue';
+import Daybreak from '../common/Daybreak.vue';
+import FocusControl from '../common/FocusControl.vue';
+import { settingsState } from '../../stores/settings';
+import logo from '../../assets/app-logo.png';
 import SystemOverview from '../system/SystemOverview.vue';
 import MessagePanel from './MessagePanel.vue';
 import MessageIndicator from './MessageIndicator.vue';
@@ -228,12 +231,9 @@ onBeforeUnmount(() => {
         <!-- Whisper-quiet micro header & native drag region -->
         <header class="micro-header" data-tauri-drag-region="deep">
           <div class="brand-group" data-tauri-drag-region="deep">
-            <IconSvg name="grip" :size="12" class="drag-grip" />
-            <StatusIndicator
-              :status="clickThrough ? 'warning' : 'info'"
-              :pulse="!isDimmed"
-            />
-            <span class="brand-name">GhostDisplay</span>
+            <img :src="logo" class="brand-icon" alt="" draggable="false" />
+            <span v-if="!clickThrough" class="brand-name">GhostDisplay</span>
+            <GripVertical v-if="!clickThrough" :size="14" class="drag-grip" />
             <button
               v-if="clickThrough"
               ref="passthroughExitRef"
@@ -247,6 +247,7 @@ onBeforeUnmount(() => {
           </div>
 
           <div class="window-controls">
+            <FocusControl />
             <button
               type="button"
               class="icon-btn"
@@ -254,7 +255,7 @@ onBeforeUnmount(() => {
               title="窗口置顶"
               @click="emit('toggle-pin')"
             >
-              <IconSvg name="pin" :size="13" :filled="alwaysOnTop" />
+              <Pin :size="16" :fill="alwaysOnTop ? 'currentColor' : 'none'" />
             </button>
             <button
               ref="passthroughBtnRef"
@@ -264,7 +265,7 @@ onBeforeUnmount(() => {
               title="鼠标穿透（开启后仍可点顶部提示或按住 Alt / 右键托盘恢复）"
               @click="emit('toggle-click-through')"
             >
-              <IconSvg name="passthrough" :size="13" :filled="clickThrough" />
+              <Scan :size="16" />
             </button>
             <button
               type="button"
@@ -272,7 +273,7 @@ onBeforeUnmount(() => {
               title="隐身模式"
               @click="emit('toggle-stealth')"
             >
-              <IconSvg name="stealth" :size="13" />
+              <EyeOff :size="16" />
             </button>
             <button
               v-if="dockEdge !== 'floating'"
@@ -281,7 +282,7 @@ onBeforeUnmount(() => {
               title="收起至屏幕边缘"
               @click="emit('toggle-drawer', false)"
             >
-              <IconSvg name="collapse" :size="13" />
+              <PanelRightClose :size="16" />
             </button>
             <button
               type="button"
@@ -289,14 +290,15 @@ onBeforeUnmount(() => {
               title="设置中心"
               @click="emit('toggle-settings')"
             >
-              <IconSvg name="settings" :size="13" />
+              <Settings :size="16" />
             </button>
           </div>
         </header>
 
         <!-- Body: System + Message Stream -->
         <div class="drawer-content">
-          <SystemOverview />
+          <Daybreak v-if="settingsState.top_panel_mode === 'today'" class="overview-section today" />
+          <SystemOverview v-else-if="settingsState.top_panel_mode !== 'inbox'" class="overview-section" />
           <MessagePanel />
         </div>
 
@@ -327,6 +329,14 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.drawer-content:has(.composing, .reading) .overview-section { display: none; }
+.today { margin: 0 14px 3px; }
+.brand-icon { width: 27px; height: 27px; object-fit: cover; pointer-events: none; }
+@media (max-width: 395px) {
+  .drag-grip { display:none; }
+  .window-controls { gap: 0; }
+  .brand-icon { width:23px; height:23px; }
+}
 .drawer-stage {
   position: relative;
   width: 100%;
@@ -387,9 +397,8 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 10px 12px 7px 14px;
+  padding: 11px 13px;
   cursor: grab;
-  border-bottom: 1px solid var(--border-hairline);
 }
 
 .micro-header:active {
@@ -410,7 +419,7 @@ onBeforeUnmount(() => {
 
 .brand-name {
   font-family: var(--font-display);
-  font-size: 12.5px;
+  font-size: 14px;
   font-weight: 600;
   line-height: 1;
   letter-spacing: 0.015em;
@@ -441,7 +450,7 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 2px;
-  opacity: 0.72;
+  opacity: 1;
   transition: opacity 180ms ease;
 }
 
@@ -450,8 +459,8 @@ onBeforeUnmount(() => {
 }
 
 .icon-btn {
-  width: 24px;
-  height: 24px;
+  width: 29px;
+  height: 29px;
   border: none;
   border-radius: 7px;
   background: transparent;

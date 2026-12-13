@@ -1,5 +1,7 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted } from 'vue';
+import { destroySettingsStore, isQuiet } from './stores/settings';
+import { isRssMessage } from './utils/messageData';
 import MessageDrawer from './components/message/MessageDrawer.vue';
 import { isTauriRuntime, safeInvoke } from './services/tauriBridge';
 import { useSettings } from './composables/useSettings';
@@ -44,7 +46,7 @@ const {
   startDragging,
   startResize,
 } = useDesktopWindow({
-  unreadCountRef: alertUnreadCount,
+  unreadCountRef: computed(() => isQuiet() ? 0 : alertUnreadCount.value),
   onOpenSettings: openStandaloneSettings,
   onMarkAllRead: markAllRead,
   onClearRead: clearReadMessages,
@@ -57,23 +59,14 @@ const isSystemPanelVisible = computed(() => isPanelVisible.value && settings.top
 
 onMounted(async () => {
   await initSettingsStore();
+  stopIncomingHook = onNewMessageArrived((msg, reminder) => {
+    if (!reminder && isRssMessage(msg)) return;
+    if (settings.auto_expand_drawer && !settings.click_through) wakeFromStealth(true);
+  });
   await initMessagesStore();
   await initDesktopWindow();
   startMonitoring(isSystemPanelVisible);
   startMarketMonitoring(isPanelVisible);
-
-  stopIncomingHook = onNewMessageArrived((msg) => {
-    if (
-      msg?.metadata?.feed_id ||
-      msg?.metadata?.feed_url ||
-      String(msg?.id || '').startsWith('rss_')
-    ) {
-      return;
-    }
-    if (settings.auto_expand_drawer && !settings.click_through) {
-      wakeFromStealth(true);
-    }
-  });
 });
 
 onBeforeUnmount(() => {
@@ -82,6 +75,7 @@ onBeforeUnmount(() => {
   stopMarketMonitoring();
   destroyMessagesStore();
   destroyDesktopWindow();
+  destroySettingsStore();
 });
 </script>
 

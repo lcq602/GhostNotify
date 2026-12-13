@@ -13,15 +13,22 @@ export async function safeInvoke(command, args = {}, fallback = null) {
   return invoke(command, args);
 }
 
-export async function safeListen(eventName, handler) {
+const previewBus = typeof window !== 'undefined' && !isTauriRuntime() && typeof BroadcastChannel !== 'undefined'
+  ? new BroadcastChannel('ghostdisplay.preview') : null;
+
+export async function safeListen(eventName, handler, local = false) {
   if (!isTauriRuntime()) {
-    return () => {};
+    const receive = ({ data }) => {
+      if (data.eventName === eventName) handler(data);
+    };
+    previewBus?.addEventListener('message', receive);
+    return () => previewBus?.removeEventListener('message', receive);
   }
-  return listen(eventName, handler);
+  return listen(eventName, handler, local ? { target: getCurrentWindow().label } : undefined);
 }
 
 export async function safeEmit(eventName, payload = null) {
-  if (!isTauriRuntime()) return;
+  if (!isTauriRuntime()) return previewBus?.postMessage({ eventName, payload });
   return emit(eventName, payload);
 }
 

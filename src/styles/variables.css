@@ -4,16 +4,17 @@
   --font-mono: 'Cascadia Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Consolas, monospace;
 
   /* Configurable via Settings */
-  --glass-opacity: 0.74;
+  --glass-opacity: 0.9;
   --glass-blur: 22px;
-  --glass-rgb: 14, 17, 24;
-  --glass-surface-rgb: 22, 27, 37;
-  --glass-elevated-rgb: 30, 37, 50;
+  --glass-rgb: 14, 18, 29;
+  --glass-surface-rgb: 26, 32, 48;
+  --glass-elevated-rgb: 33, 41, 61;
 
   /* Typography & Ink */
   --text-primary: #eef2f8;
-  --text-secondary: #9aa7bd;
-  --text-muted: #68758c;
+  --text-secondary: #b5c2d6;
+  --source-local: #c6b8ff;
+  --text-muted: #94a3bc;
 
   /* Specular Borders & Hairlines */
   --border-subtle: rgba(255, 255, 255, 0.09);
@@ -61,7 +62,11 @@
   --glass-elevated-rgb: 255, 255, 255;
   --text-primary: #151b26;
   --text-secondary: #4a566b;
-  --text-muted: #768399;
+  --text-muted: #53627a;
+  --source-local: #6c48be;
+  --status-success: #13764a;
+  --status-danger: #b42d43;
+  --status-warning: #915900;
   --border-subtle: rgba(18, 24, 38, 0.11);
   --border-highlight: rgba(255, 255, 255, 0.72);
   --border-hairline: rgba(18, 24, 38, 0.06);

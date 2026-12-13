@@ -10,14 +10,14 @@ use crate::storage;
 #[cfg(target_os = "windows")]
 mod win32 {
     #[repr(C)]
-    pub struct POINT {
+    pub struct Point {
         pub x: i32,
         pub y: i32,
     }
 
     #[link(name = "user32")]
     unsafe extern "system" {
-        pub fn GetCursorPos(lp_point: *mut POINT) -> i32;
+        pub fn GetCursorPos(lp_point: *mut Point) -> i32;
         pub fn GetAsyncKeyState(v_key: i32) -> i16;
     }
 
@@ -25,13 +25,9 @@ mod win32 {
     pub const VK_MENU: i32 = 0x12;
 
     pub fn cursor_pos() -> Option<(i32, i32)> {
-        let mut pt = POINT { x: 0, y: 0 };
+        let mut pt = Point { x: 0, y: 0 };
         let ok = unsafe { GetCursorPos(&mut pt) };
-        if ok != 0 {
-            Some((pt.x, pt.y))
-        } else {
-            None
-        }
+        if ok != 0 { Some((pt.x, pt.y)) } else { None }
     }
 
     pub fn is_alt_pressed() -> bool {
@@ -114,45 +110,56 @@ pub fn restore_window_state(app: &AppHandle, window: &WebviewWindow) {
     let settings = storage::load_settings(app);
     let preferred_mon = settings.target_monitor.trim();
 
-    if let Some(saved) = storage::load_window_state(app) {
-        if saved.width >= 360 && saved.height >= 420 && saved.x > -10000 && saved.y > -10000 {
-            let clamped_w = saved.width.clamp(360, 1200);
-            let clamped_h = saved.height.clamp(420, 1400);
+    if let Some(saved) = storage::load_window_state(app)
+        && saved.width >= 360
+        && saved.height >= 420
+        && saved.x > -10000
+        && saved.y > -10000
+    {
+        let clamped_w = saved.width.clamp(360, 1200);
+        let clamped_h = saved.height.clamp(420, 1400);
 
-            // Pick preferred monitor (if specified), or monitor containing saved center, or primary
-            let center_x = saved.x + (clamped_w as i32 / 2);
-            let center_y = saved.y + (clamped_h as i32 / 2);
-            let target_monitor = (!preferred_mon.is_empty() && preferred_mon != "auto")
-                .then(|| monitors.iter().find(|m| m.name.as_deref() == Some(preferred_mon)))
-                .flatten()
-                .or_else(|| {
-                    monitors.iter().find(|m| {
-                        center_x >= m.work_x
-                            && center_x <= m.work_x + m.work_width as i32
-                            && center_y >= m.work_y
-                            && center_y <= m.work_y + m.work_height as i32
-                    })
+        // Pick preferred monitor (if specified), or monitor containing saved center, or primary
+        let center_x = saved.x + (clamped_w as i32 / 2);
+        let center_y = saved.y + (clamped_h as i32 / 2);
+        let target_monitor = (!preferred_mon.is_empty() && preferred_mon != "auto")
+            .then(|| {
+                monitors
+                    .iter()
+                    .find(|m| m.name.as_deref() == Some(preferred_mon))
+            })
+            .flatten()
+            .or_else(|| {
+                monitors.iter().find(|m| {
+                    center_x >= m.work_x
+                        && center_x <= m.work_x + m.work_width as i32
+                        && center_y >= m.work_y
+                        && center_y <= m.work_y + m.work_height as i32
                 })
-                .or_else(|| monitors.iter().find(|m| m.is_primary))
-                .or_else(|| monitors.first());
+            })
+            .or_else(|| monitors.iter().find(|m| m.is_primary))
+            .or_else(|| monitors.first());
 
-            if let Some(mon) = target_monitor {
-                let final_w = clamped_w.min(mon.work_width.saturating_sub(16).max(360));
-                let final_h = clamped_h.min(mon.work_height.saturating_sub(16).max(420));
-                let max_x = mon.work_x + (mon.work_width as i32 - final_w as i32).max(0);
-                let max_y = mon.work_y + (mon.work_height as i32 - final_h as i32).max(0);
-                let x = saved.x.clamp(mon.work_x, max_x);
-                let y = saved.y.clamp(mon.work_y, max_y);
-                let _ = window.set_size(PhysicalSize::new(final_w, final_h));
-                let _ = window.set_position(PhysicalPosition::new(x, y));
-                return;
-            }
+        if let Some(mon) = target_monitor {
+            let final_w = clamped_w.min(mon.work_width.saturating_sub(16).max(360));
+            let final_h = clamped_h.min(mon.work_height.saturating_sub(16).max(420));
+            let max_x = mon.work_x + (mon.work_width as i32 - final_w as i32).max(0);
+            let max_y = mon.work_y + (mon.work_height as i32 - final_h as i32).max(0);
+            let x = saved.x.clamp(mon.work_x, max_x);
+            let y = saved.y.clamp(mon.work_y, max_y);
+            let _ = window.set_size(PhysicalSize::new(final_w, final_h));
+            let _ = window.set_position(PhysicalPosition::new(x, y));
+            return;
         }
     }
 
     // Default placement: flush against right edge of target/primary monitor work area
     let target_mon = (!preferred_mon.is_empty() && preferred_mon != "auto")
-        .then(|| monitors.iter().find(|m| m.name.as_deref() == Some(preferred_mon)))
+        .then(|| {
+            monitors
+                .iter()
+                .find(|m| m.name.as_deref() == Some(preferred_mon))
+        })
         .flatten()
         .or_else(|| monitors.iter().find(|m| m.is_primary))
         .or_else(|| monitors.first());
@@ -167,7 +174,10 @@ pub fn restore_window_state(app: &AppHandle, window: &WebviewWindow) {
     }
 }
 
-pub fn capture_and_save_window_state(app: &AppHandle, window: &WebviewWindow) -> Result<WindowState, String> {
+pub fn capture_and_save_window_state(
+    app: &AppHandle,
+    window: &WebviewWindow,
+) -> Result<WindowState, String> {
     if window.is_minimized().unwrap_or(false) {
         return Err("window is minimized".to_string());
     }
@@ -288,7 +298,10 @@ pub fn dock_to_edge(
     let (x, y) = match edge {
         "left" => {
             let max_y = (work.size.height as i32 - h).max(0);
-            (work.position.x, work.position.y + (max_y as f32 * ratio).round() as i32)
+            (
+                work.position.x,
+                work.position.y + (max_y as f32 * ratio).round() as i32,
+            )
         }
         "right" => {
             let max_y = (work.size.height as i32 - h).max(0);
@@ -299,7 +312,10 @@ pub fn dock_to_edge(
         }
         "top" => {
             let max_x = (work.size.width as i32 - w).max(0);
-            (work.position.x + (max_x as f32 * ratio).round() as i32, work.position.y)
+            (
+                work.position.x + (max_x as f32 * ratio).round() as i32,
+                work.position.y,
+            )
         }
         "bottom" => {
             let max_x = (work.size.width as i32 - w).max(0);
@@ -332,14 +348,8 @@ pub fn dock_to_edge(
 }
 
 pub fn compute_snap_decision(
-    pos_x: i32,
-    pos_y: i32,
-    w: i32,
-    h: i32,
-    work_x: i32,
-    work_y: i32,
-    work_w: i32,
-    work_h: i32,
+    (pos_x, pos_y, w, h): (i32, i32, i32, i32),
+    (work_x, work_y, work_w, work_h): (i32, i32, i32, i32),
     scale: f64,
     current_edge: &str,
     current_ratio: f32,
@@ -442,14 +452,13 @@ pub fn snap_to_nearby_edge(
 
     let scale = monitor.scale_factor().max(0.5);
     let (target_edge, final_x, final_y, ratio) = compute_snap_decision(
-        pos.x,
-        pos.y,
-        size.width as i32,
-        size.height as i32,
-        work.position.x,
-        work.position.y,
-        work.size.width as i32,
-        work.size.height as i32,
+        (pos.x, pos.y, size.width as i32, size.height as i32),
+        (
+            work.position.x,
+            work.position.y,
+            work.size.width as i32,
+            work.size.height as i32,
+        ),
         scale,
         current_edge,
         current_ratio,
@@ -486,7 +495,9 @@ pub fn apply_click_through_flag(
         window
             .set_ignore_cursor_events(ignore)
             .map_err(|e| format!("set_ignore_cursor_events failed: {e}"))?;
-        runtime.current_click_through.store(ignore, Ordering::Relaxed);
+        runtime
+            .current_click_through
+            .store(ignore, Ordering::Relaxed);
     }
     Ok(())
 }
@@ -543,10 +554,30 @@ pub fn start_cursor_watcher(app: AppHandle, runtime: Arc<WindowRuntimeState>) {
                 // Small 4px bleed on the docked edge prevents DPI rounding from missing the screen border
                 let edge_bleed = 4.0;
                 let in_window_edge = match config.dock_edge.as_str() {
-                    "right" => rel_x >= 0.0 && rel_x <= (win_w + edge_bleed) && rel_y >= -edge_bleed && rel_y <= (win_h + edge_bleed),
-                    "left" => rel_x >= -edge_bleed && rel_x <= win_w && rel_y >= -edge_bleed && rel_y <= (win_h + edge_bleed),
-                    "top" => rel_x >= -edge_bleed && rel_x <= (win_w + edge_bleed) && rel_y >= -edge_bleed && rel_y <= win_h,
-                    "bottom" => rel_x >= -edge_bleed && rel_x <= (win_w + edge_bleed) && rel_y >= 0.0 && rel_y <= (win_h + edge_bleed),
+                    "right" => {
+                        rel_x >= 0.0
+                            && rel_x <= (win_w + edge_bleed)
+                            && rel_y >= -edge_bleed
+                            && rel_y <= (win_h + edge_bleed)
+                    }
+                    "left" => {
+                        rel_x >= -edge_bleed
+                            && rel_x <= win_w
+                            && rel_y >= -edge_bleed
+                            && rel_y <= (win_h + edge_bleed)
+                    }
+                    "top" => {
+                        rel_x >= -edge_bleed
+                            && rel_x <= (win_w + edge_bleed)
+                            && rel_y >= -edge_bleed
+                            && rel_y <= win_h
+                    }
+                    "bottom" => {
+                        rel_x >= -edge_bleed
+                            && rel_x <= (win_w + edge_bleed)
+                            && rel_y >= 0.0
+                            && rel_y <= (win_h + edge_bleed)
+                    }
                     _ => rel_x >= 0.0 && rel_x <= win_w && rel_y >= 0.0 && rel_y <= win_h,
                 };
                 let in_window = rel_x >= 0.0 && rel_x <= win_w && rel_y >= 0.0 && rel_y <= win_h;
@@ -599,7 +630,8 @@ pub fn start_cursor_watcher(app: AppHandle, runtime: Arc<WindowRuntimeState>) {
                     }
                     // Allow 3px bleed ONLY on the screen-border side of the docked edge so DPI rounding never misses the pill,
                     // while keeping strict 0px bounds on all other sides so nearby cursor movement does not trigger.
-                    let (pad_left, pad_right, pad_top, pad_bottom) = match config.dock_edge.as_str() {
+                    let (pad_left, pad_right, pad_top, pad_bottom) = match config.dock_edge.as_str()
+                    {
                         "right" => (0.0, 3.0, 0.0, 0.0),
                         "left" => (3.0, 0.0, 0.0, 0.0),
                         "top" => (0.0, 0.0, 3.0, 0.0),
@@ -617,11 +649,7 @@ pub fn start_cursor_watcher(app: AppHandle, runtime: Arc<WindowRuntimeState>) {
                 let should_ignore = match config.mode.as_str() {
                     "passthrough" => {
                         collapsed_drag_active = false;
-                        if (alt_override && in_window) || inside_escape_rects(3.0) {
-                            false
-                        } else {
-                            true
-                        }
+                        !((alt_override && in_window) || inside_escape_rects(3.0))
                     }
                     "stealth" => {
                         collapsed_drag_active = false;
@@ -654,11 +682,7 @@ pub fn start_cursor_watcher(app: AppHandle, runtime: Arc<WindowRuntimeState>) {
                         } else if !left_down {
                             collapsed_drag_active = false;
                         }
-                        if (alt_override && in_window) || on_pill || collapsed_drag_active {
-                            false
-                        } else {
-                            true
-                        }
+                        !((alt_override && in_window) || on_pill || collapsed_drag_active)
                     }
                     _ => {
                         collapsed_drag_active = false;
@@ -702,25 +726,27 @@ mod tests {
     fn snaps_near_right_and_left_edges() {
         // 1920x1030 work area, 525x800 panel, scale 1.25 -> snap_px = 43
         let (edge, nx, ny, ratio) = compute_snap_decision(
-            1375, 115, 525, 800, 0, 0, 1920, 1030, 1.25, "floating", 0.5,
+            (1375, 115, 525, 800),
+            (0, 0, 1920, 1030),
+            1.25,
+            "floating",
+            0.5,
         );
         assert_eq!(edge, "right");
         assert_eq!(nx, 1395);
         assert_eq!(ny, 115);
         assert!((ratio - 0.5).abs() < 0.01);
 
-        let (edge_l, nxl, _, _) = compute_snap_decision(
-            18, 100, 525, 800, 0, 0, 1920, 1030, 1.25, "right", 0.5,
-        );
+        let (edge_l, nxl, _, _) =
+            compute_snap_decision((18, 100, 525, 800), (0, 0, 1920, 1030), 1.25, "right", 0.5);
         assert_eq!(edge_l, "left");
         assert_eq!(nxl, 0);
     }
 
     #[test]
     fn detaches_to_floating_when_far_from_edges() {
-        let (edge, nx, ny, ratio) = compute_snap_decision(
-            500, 120, 525, 800, 0, 0, 1920, 1030, 1.25, "right", 0.4,
-        );
+        let (edge, nx, ny, ratio) =
+            compute_snap_decision((500, 120, 525, 800), (0, 0, 1920, 1030), 1.25, "right", 0.4);
         assert_eq!(edge, "floating");
         assert_eq!((nx, ny), (500, 120));
         assert!((ratio - 0.4).abs() < 0.001);

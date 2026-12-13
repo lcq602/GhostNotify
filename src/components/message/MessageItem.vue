@@ -1,298 +1,119 @@
 <script setup>
 import { computed, reactive } from 'vue';
-import { useMessages } from '../../composables/useMessages';
-import IconSvg from '../common/IconSvg.vue';
+import { AlarmClock, BellRing, BookOpen, Bot, Check, Circle, Clock3, Code2, NotebookPen,
+  PanelRightClose, Radio, Rss, Search, Star, Trash2 } from '@lucide/vue';
+import { settingsState } from '../../stores/settings';
+import { getMessageSourceLabel } from '../../stores/messages';
 
-const { getMessageSourceLabel } = useMessages();
-
-const props = defineProps({
-  message: {
-    type: Object,
-    required: true,
-  },
-});
-
-const brokenImages = reactive({});
-const visibleImages = computed(() =>
-  Array.isArray(props.message.images)
-    ? props.message.images.filter((url) => url && !brokenImages[url])
-    : [],
-);
-
-const emit = defineEmits(['select', 'toggle-read', 'toggle-pin', 'delete']);
-
+const props = defineProps({ message: { type: Object, required: true }, now: { type: Number, required: true } });
+const emit = defineEmits(['select', 'toggle-read', 'toggle-pin', 'delete', 'remind']);
+const brokenImages = reactive(new Set());
+const visibleImages = computed(() => settingsState.compact_list ? [] : props.message.images.filter(url => !brokenImages.has(url)));
 const sourceLabel = computed(() => getMessageSourceLabel(props.message));
-
-const showExtraSource = computed(() => {
-  const src = String(props.message.source || '').trim();
-  return Boolean(src && src !== sourceLabel.value);
+const tips = [BookOpen, Radio, Search, PanelRightClose];
+const icon = computed(() => {
+  const msg = props.message;
+  if (msg.snoozed_until) return Clock3;
+  if (msg.id.startsWith('msg_seed_')) return tips[Number(msg.id.slice(-1)) - 1] || BookOpen;
+  if (msg.metadata?.feed_id) return Rss;
+  if (msg.metadata?.mqtt_id) return Radio;
+  return ({ agent: Bot, dev: Code2, news: Rss, system: BellRing })[msg.category] || NotebookPen;
 });
-
-const sourceChipStyle = computed(() => {
-  const meta = props.message.metadata || {};
-  const s = String(props.message.source || '').toLowerCase();
-  if (meta.mqtt_id || s.includes('mqtt') || s.includes('cloudflare') || s.includes('relay')) {
-    return { color: '#7ad4a6', borderColor: 'rgba(98, 201, 150, 0.28)' };
-  }
-  if (meta.feed_id || meta.feed_url || String(props.message.id || '').startsWith('rss_') || s.includes('rss')) {
-    return { color: 'var(--accent)', borderColor: 'var(--accent-soft)' };
-  }
-  return { color: '#b4a5f7', borderColor: 'rgba(180, 165, 247, 0.28)' };
-});
-
 const relativeTime = computed(() => {
-  const diffSec = Math.max(0, Math.floor((Date.now() - props.message.timestamp) / 1000));
-  if (diffSec < 45) return '刚刚';
-  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m`;
-  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h`;
-  return `${Math.floor(diffSec / 86400)}d`;
+  const msg = props.message;
+  if (msg.snoozed_until) return new Date(msg.snoozed_until).toLocaleString('zh-CN', {
+    month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false,
+  });
+  const sec = Math.max(0, Math.floor((props.now - msg.timestamp) / 1000));
+  if (sec < 60) return '刚刚';
+  if (sec < 3600) return Math.floor(sec / 60) + ' 分钟前';
+  if (sec < 86400) return Math.floor(sec / 3600) + ' 小时前';
+  return Math.floor(sec / 86400) + ' 天前';
 });
 </script>
 
 <template>
-  <article
-    class="message-item"
-    :class="[
-      `priority-${message.priority}`,
-      { 'is-unread': !message.read, 'is-pinned': message.pinned },
-    ]"
-    @click="emit('select', message)"
-  >
-    <span class="priority-accent" aria-hidden="true" />
-
+  <article class="message-item" tabindex="0" :aria-label="message.title"
+    :class="{ unread: !message.read, compact: settingsState.compact_list }"
+    @click="emit('select', message)" @keydown.enter.self.prevent="emit('select', message)"
+    @keydown.space.self.prevent="emit('select', message)">
+    <div class="avatar" :class="{ urgent: message.priority === 'critical' }">
+      <component :is="icon" :size="17" :stroke-width="1.85" />
+      <span v-if="!message.read" class="unread-dot" />
+    </div>
     <div class="message-body">
       <div class="message-top">
-        <div class="message-badges">
-          <span v-if="!message.read" class="unread-dot" title="未读" />
-          <span class="cat-chip" :style="sourceChipStyle">{{ sourceLabel }}</span>
-          <span v-if="showExtraSource" class="source-name">{{ message.source }}</span>
-          <span v-if="message.pinned" class="pin-mark" title="已置顶">置顶</span>
-        </div>
-        <span class="time-text tabular-nums">{{ relativeTime }}</span>
+        <span class="cat-chip">{{ sourceLabel }}</span>
+        <span v-if="message.source !== sourceLabel" class="source-name">· {{ message.source }}</span>
+        <Star v-if="message.pinned" class="pin-mark" :size="12" fill="currentColor" aria-label="已置顶" />
+        <span v-if="message.priority === 'critical'" class="urgent">紧急</span>
+        <span v-else-if="message.priority === 'high'" class="pin-mark">重要</span>
+        <time class="tabular-nums" :class="{ due: message.snoozed_until }">{{ relativeTime }}</time>
       </div>
-
       <h4 class="message-title">{{ message.title }}</h4>
-      <p v-if="message.content" class="message-preview">{{ message.content }}</p>
-
-      <div v-if="visibleImages.length === 1" class="media-single">
-        <img
-          :src="visibleImages[0]"
-          alt=""
-          loading="lazy"
-          referrerpolicy="no-referrer"
-          @error="brokenImages[visibleImages[0]] = true"
-        />
-      </div>
-      <div v-else-if="visibleImages.length > 1" class="media-grid">
-        <div
-          v-for="(imgUrl, idx) in visibleImages.slice(0, 3)"
-          :key="imgUrl"
-          class="media-thumb"
-        >
-          <img
-            :src="imgUrl"
-            alt=""
-            loading="lazy"
-            referrerpolicy="no-referrer"
-            @error="brokenImages[imgUrl] = true"
-          />
-          <span v-if="idx === 2 && visibleImages.length > 3" class="media-more">
-            +{{ visibleImages.length - 3 }}
-          </span>
+      <p v-if="message.content && !settingsState.compact_list" class="message-preview">{{ message.content }}</p>
+      <div v-if="visibleImages.length" :class="visibleImages.length === 1 ? 'media-single' : 'media-grid'">
+        <div v-for="(url, i) in visibleImages.slice(0, 3)" :key="url" :class="{ 'media-thumb': visibleImages.length > 1 }">
+          <img :src="url" alt="" loading="lazy" referrerpolicy="no-referrer" @error="brokenImages.add(url)" />
+          <span v-if="i === 2 && visibleImages.length > 3" class="media-more">+{{ visibleImages.length - 3 }}</span>
         </div>
       </div>
-
-      <div
-        v-if="!message.read && message.durationSec > 0"
-        class="countdown-track"
-        aria-hidden="true"
-      >
-        <div
-          class="countdown-fill"
-          :style="{ animationDuration: `${message.durationSec}s` }"
-        />
+      <div v-if="!message.read && message.durationSec > 0" class="countdown-track" aria-hidden="true">
+        <div class="countdown-fill" :style="{ animationDuration: message.durationSec + 's' }" />
       </div>
     </div>
-
     <div class="hover-actions" @click.stop>
-      <button
-        type="button"
-        class="action-btn"
-        :title="message.pinned ? '取消置顶' : '置顶消息'"
-        @click="emit('toggle-pin', message.id)"
-      >
-        <IconSvg name="star" :size="11" :filled="message.pinned" />
+      <button class="action-btn" :title="message.snoozed_until ? '移回收件箱' : '15 分钟后提醒'"
+              @click="emit('remind', message.id, message.snoozed_until ? 0 : 15)"><AlarmClock :size="14" /></button>
+      <button class="action-btn" :title="message.pinned ? '取消置顶' : '置顶消息'" @click="emit('toggle-pin', message.id)">
+        <Star :size="14" :fill="message.pinned ? 'currentColor' : 'none'" />
       </button>
-      <button
-        type="button"
-        class="action-btn"
-        :title="message.read ? '标为未读' : '标为已读'"
-        @click="emit('toggle-read', message.id, !message.read)"
-      >
-        <IconSvg :name="message.read ? 'circle' : 'check'" :size="11" />
+      <button v-if="!message.snoozed_until" class="action-btn" :title="message.read ? '标为未读' : '标为已读'"
+              @click="emit('toggle-read', message.id, !message.read)">
+        <Circle v-if="message.read" :size="14" /><Check v-else :size="14" />
       </button>
-      <button
-        type="button"
-        class="action-btn danger"
-        title="删除消息"
-        @click="emit('delete', message.id)"
-      >
-        <IconSvg name="close" :size="11" />
-      </button>
+      <button class="action-btn danger" title="删除消息" @click="emit('delete', message.id)"><Trash2 :size="13" /></button>
     </div>
   </article>
 </template>
 
 <style scoped>
 .message-item {
-  position: relative;
-  display: flex;
-  align-items: stretch;
-  gap: 10px;
-  padding: 9px 10px 9px 12px;
-  border-radius: 12px;
-  background: rgba(var(--glass-surface-rgb), 0.34);
-  border: 1px solid transparent;
-  cursor: pointer;
-  transition:
-    background-color 180ms ease,
-    border-color 180ms ease,
-    transform 200ms var(--ease-spring);
+  position:relative; display:flex; align-items:flex-start; gap:11px; padding:12px;
+  border-radius:13px; background:rgba(var(--glass-surface-rgb),.54);
+  border:1px solid var(--border-hairline); cursor:pointer;
+  transition: background-color .18s ease, border-color .18s ease;
 }
-
-.message-item:hover {
-  background: rgba(var(--glass-elevated-rgb), 0.52);
-  border-color: var(--border-hairline);
-  transform: translateY(-1px);
+.message-item.compact { padding-block:7px; }
+.unread { background:rgba(var(--glass-elevated-rgb),.72); }
+.message-item:hover, .message-item:focus-within { border-color:var(--border-highlight); background:rgb(var(--glass-elevated-rgb)); }
+.avatar {
+  position:relative; flex:0 0 32px; height:32px; display:grid; place-items:center;
+  background:color-mix(in srgb, currentColor 13%, transparent); color:var(--accent); border-radius:10px;
 }
-
-.message-item.is-unread {
-  background: rgba(var(--glass-elevated-rgb), 0.44);
-}
-
-.priority-accent {
-  position: absolute;
-  left: 4px;
-  top: 9px;
-  bottom: 9px;
-  width: 2px;
-  border-radius: 99px;
-  background: var(--text-muted);
-  opacity: 0.45;
-}
-
-.priority-critical .priority-accent {
-  background: var(--status-danger);
-  opacity: 0.95;
-}
-
-.priority-high .priority-accent {
-  background: var(--status-warning);
-  opacity: 0.85;
-}
-
-.priority-normal .priority-accent {
-  background: var(--accent);
-  opacity: 0.6;
-}
-
-.priority-low .priority-accent {
-  background: var(--text-muted);
-  opacity: 0.3;
-}
-
-.message-body {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-}
-
-.message-top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-}
-
-.message-badges {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
-
+.lucide-radio, .lucide-bot { color:var(--source-local); }
+.lucide-search, .lucide-code { color:var(--status-success); }
+.lucide-rss, .lucide-panel-right-close, .pin-mark { color:var(--status-warning); }
+.avatar:has(.lucide-radio,.lucide-bot) { color:var(--source-local); }
+.avatar:has(.lucide-search,.lucide-code) { color:var(--status-success); }
+.avatar:has(.lucide-rss,.lucide-panel-right-close) { color:var(--status-warning); }
+.urgent { color:var(--status-danger); }
 .unread-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--accent);
-  box-shadow: 0 0 6px var(--accent);
-  flex-shrink: 0;
+  position:absolute; top:-2px; right:-2px; width:8px; height:8px; border-radius:50%;
+  background:var(--accent); box-shadow:0 0 0 2px rgb(var(--glass-elevated-rgb));
 }
-
-.cat-chip {
-  font-size: 10px;
-  font-weight: 500;
-  padding: 1px 6px;
-  border-radius: 6px;
-  background: rgba(255, 255, 255, 0.05);
-  border: 1px solid transparent;
-  color: var(--text-secondary);
-  flex-shrink: 0;
-}
-
-[data-theme='frost'] .cat-chip {
-  background: rgba(18, 24, 38, 0.06);
-}
-
-.source-name {
-  font-size: 10.5px;
-  color: var(--text-muted);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.pin-mark {
-  font-size: 9.5px;
-  color: var(--status-warning);
-  opacity: 0.9;
-  flex-shrink: 0;
-}
-
-.time-text {
-  font-size: 10px;
-  color: var(--text-muted);
-  flex-shrink: 0;
-}
-
-.message-title {
-  margin: 0;
-  font-size: var(--msg-font-size, 13px);
-  font-weight: 600;
-  line-height: 1.4;
-  color: var(--text-primary);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.message-item:not(.is-unread) .message-title {
-  font-weight: 500;
-  color: var(--text-secondary);
-}
-
+.message-body { flex:1; min-width:0; display:grid; gap:3px; grid-template-columns:minmax(0,1fr); }
+.message-top { display:flex; align-items:center; gap:6px; font-size:11px; color:var(--text-secondary); white-space:nowrap; }
+.cat-chip, .source-name, .message-title { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.source-name { color:var(--text-muted); }
+time { margin-left:auto; color:var(--text-muted); font-size:10.5px; }
+time.due { color:var(--accent); }
+.message-title { margin:0; font-size:var(--msg-font-size,13px); font-weight:600; line-height:1.5; }
+.message-item:not(.unread) .message-title { color:var(--text-secondary); font-weight:500; }
 .message-preview {
-  margin: 0;
-  font-size: calc(var(--msg-font-size, 13px) - 1.5px);
-  line-height: 1.45;
-  color: var(--text-muted);
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
+  margin:0; font-size:calc(var(--msg-font-size,13px) - 1px); line-height:1.5;
+  overflow-wrap:anywhere; color:var(--text-secondary); display:-webkit-box;
+  -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden;
 }
 
 .media-single {
@@ -374,7 +195,7 @@ const relativeTime = computed(() => {
 .hover-actions {
   position: absolute;
   right: 8px;
-  bottom: 7px;
+  top: 5px;
   display: flex;
   align-items: center;
   gap: 3px;
@@ -388,14 +209,15 @@ const relativeTime = computed(() => {
   transition: opacity 150ms ease;
 }
 
+.message-item:focus-within .hover-actions,
 .message-item:hover .hover-actions {
   opacity: 1;
   pointer-events: auto;
 }
 
 .action-btn {
-  width: 20px;
-  height: 20px;
+  width: 24px;
+  height: 24px;
   border: none;
   border-radius: 6px;
   background: transparent;

@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "settings-close",
+  "description": "Complete a settings close request after pending preferences are saved.",
+  "windows": ["settings"],
+  "permissions": ["core:window:allow-destroy"]
+}

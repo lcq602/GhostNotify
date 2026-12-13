@@ -33,7 +33,9 @@ defineProps({
   height: 100%;
   min-height: 0;
   border-radius: var(--radius-shell);
-  background: rgba(var(--glass-rgb), var(--glass-opacity));
+  background:
+    radial-gradient(ellipse 95% 48% at 0 0, var(--accent-soft), transparent),
+    rgba(var(--glass-rgb), var(--glass-opacity));
   backdrop-filter: blur(var(--glass-blur)) saturate(145%);
   -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(145%);
   border: 1px solid var(--border-subtle);

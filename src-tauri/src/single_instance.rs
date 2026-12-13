@@ -22,7 +22,11 @@ mod imp {
             b_initial_state: i32,
             lp_name: *const u16,
         ) -> *mut c_void;
-        fn OpenEventW(dw_desired_access: u32, b_inherit_handle: i32, lp_name: *const u16) -> *mut c_void;
+        fn OpenEventW(
+            dw_desired_access: u32,
+            b_inherit_handle: i32,
+            lp_name: *const u16,
+        ) -> *mut c_void;
         fn SetEvent(h_event: *mut c_void) -> i32;
         fn WaitForSingleObject(h_handle: *mut c_void, dw_milliseconds: u32) -> u32;
         fn CloseHandle(h_object: *mut c_void) -> i32;
@@ -34,6 +38,16 @@ mod imp {
 
     struct RawHandle(*mut c_void);
     unsafe impl Send for RawHandle {}
+
+    impl Drop for RawHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
 
     pub struct SingleInstanceGuard {
         mutex: RawHandle,
@@ -77,8 +91,7 @@ mod imp {
 
     pub fn start_wake_listener(app: AppHandle, guard: SingleInstanceGuard) {
         let event_handle = guard.wake_event;
-        // Keep mutex handle leaked intentionally until process termination
-        std::mem::forget(guard.mutex);
+        let mutex = guard.mutex;
 
         if event_handle.0.is_null() {
             return;
@@ -87,6 +100,7 @@ mod imp {
         thread::Builder::new()
             .name("ghost-single-instance".to_string())
             .spawn(move || {
+                let _instance_lock = mutex;
                 let ev = event_handle;
                 loop {
                     let wait = unsafe { WaitForSingleObject(ev.0, INFINITE) };

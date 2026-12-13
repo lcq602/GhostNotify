@@ -1,4 +1,4 @@
-use futures_util::future::join_all;
+use futures_util::stream::{self, StreamExt};
 use serde_json::Value;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -36,11 +36,7 @@ fn calc_pct(last: f64, base: f64) -> f64 {
     }
 }
 
-pub fn parse_okx_ticker_response(
-    raw_json: &str,
-    inst_id: &str,
-    label: &str,
-) -> OkxTickerQuote {
+pub fn parse_okx_ticker_response(raw_json: &str, inst_id: &str, label: &str) -> OkxTickerQuote {
     let display_label = if label.trim().is_empty() {
         inst_id.split('-').next().unwrap_or(inst_id).to_string()
     } else {
@@ -124,10 +120,10 @@ fn build_inst_id_candidates(raw_input: &str) -> Vec<String> {
     let mut candidates = Vec::new();
     if clean.contains('-') {
         candidates.push(clean.clone());
-        if let Some(base) = clean.strip_suffix("-USDT") {
-            if !base.is_empty() {
-                candidates.push(format!("{base}-USDT-SWAP"));
-            }
+        if let Some(base) = clean.strip_suffix("-USDT")
+            && !base.is_empty()
+        {
+            candidates.push(format!("{base}-USDT-SWAP"));
         }
     } else {
         // Support plain stock / coin codes like "SNDK", "NVDA", "BTC":
@@ -144,10 +140,8 @@ async fn fetch_exact_inst_id(
     inst_id: &str,
     label: &str,
 ) -> OkxTickerQuote {
-    let request_url = match url::Url::parse_with_params(
-        OKX_TICKER_ENDPOINT,
-        &[("instId", inst_id)],
-    ) {
+    let request_url = match url::Url::parse_with_params(OKX_TICKER_ENDPOINT, &[("instId", inst_id)])
+    {
         Ok(u) => u,
         Err(e) => {
             let mut quote = parse_okx_ticker_response("{}", inst_id, label);
@@ -249,7 +243,13 @@ pub async fn fetch_okx_market_snapshot(
         }
     };
 
-    let quotes = join_all(active.iter().map(|s| fetch_single_ticker(&client, s))).await;
+    let quotes: Vec<_> = stream::iter(active.into_iter().map(|symbol| {
+        let client = client.clone();
+        async move { fetch_single_ticker(&client, &symbol).await }
+    }))
+    .buffered(4)
+    .collect()
+    .await;
     let first_err = if quotes.iter().all(|q| q.error.is_some()) {
         quotes.first().and_then(|q| q.error.clone())
     } else {

@@ -24,27 +24,26 @@ use system_monitor::SystemMonitorHandle;
 use window_ctrl::WindowRuntimeState;
 
 struct AppRuntime {
-    monitor: SystemMonitorHandle,
+    monitor: OnceLock<SystemMonitorHandle>,
+    settings: Mutex<GhostSettings>,
     window_runtime: Arc<WindowRuntimeState>,
     registered_agents: Mutex<HashSet<String>>,
     cloudflare: OnceLock<CloudflareManager>,
     hotkeys: OnceLock<HotkeyManager>,
 }
 
-// Keep existing template command for compatibility
 #[tauri::command]
-fn greet(name: &str) -> String {
-    format!("Hello, {}! You've been greeted from Rust!", name)
-}
-
-#[tauri::command]
-fn get_system_metrics(state: State<'_, AppRuntime>) -> Result<SystemMetrics, String> {
+async fn get_system_metrics(state: State<'_, AppRuntime>) -> Result<SystemMetrics, String> {
     let agents: Vec<String> = state
         .registered_agents
         .lock()
         .map(|set| set.iter().cloned().collect())
         .unwrap_or_default();
-    state.monitor.snapshot(agents)
+    state
+        .monitor
+        .get_or_init(SystemMonitorHandle::new)
+        .snapshot(agents)
+        .await
 }
 
 #[tauri::command]
@@ -71,21 +70,23 @@ fn unregister_external_agent(state: State<'_, AppRuntime>, name: String) -> Resu
 }
 
 #[tauri::command]
-fn load_settings(app: AppHandle) -> GhostSettings {
-    let mut settings = storage::load_settings(&app);
-    // Always start interactive on cold launch so users cannot get locked out in passthrough mode
-    settings.click_through = false;
-    if let Ok(actual_startup) = storage::get_launch_on_startup() {
-        settings.launch_on_startup = actual_startup;
-    }
-    settings
+fn load_settings(state: State<'_, AppRuntime>) -> Result<GhostSettings, String> {
+    state
+        .settings
+        .lock()
+        .map(|s| s.clone())
+        .map_err(|_| "无法读取设置".into())
 }
 
 fn effective_mqtt_sources(settings: &GhostSettings) -> Vec<MqttSourceConfig> {
     if !settings.mqtt_sources.is_empty() {
         settings.mqtt_sources.clone()
     } else if !settings.cloudflare.worker_url.trim().is_empty() {
-        vec![settings.cloudflare.to_mqtt_source("mqtt_default", "默认 MQTT 源")]
+        vec![
+            settings
+                .cloudflare
+                .to_mqtt_source("mqtt_default", "默认 MQTT 源"),
+        ]
     } else {
         Vec::new()
     }
@@ -95,11 +96,27 @@ fn effective_mqtt_sources(settings: &GhostSettings) -> Vec<MqttSourceConfig> {
 fn save_settings(
     app: AppHandle,
     state: State<'_, AppRuntime>,
-    settings: GhostSettings,
+    window: WebviewWindow,
+    patch: serde_json::Map<String, serde_json::Value>,
 ) -> Result<(), String> {
+    // Main and settings windows can both edit preferences. Merge only changed fields.
+    let mut current = state.settings.lock().map_err(|_| "无法保存设置")?;
+    let mut next = serde_json::to_value(&*current).map_err(|e| e.to_string())?;
+    for (key, value) in &patch {
+        if next.get(key).is_none() {
+            return Err(format!("未知设置项 {key}"));
+        }
+        next[key] = value.clone();
+    }
+    let settings: GhostSettings = serde_json::from_value(next).map_err(|e| e.to_string())?;
+    storage::save_settings(&app, &settings)?;
     if let Some(main_win) = app.get_webview_window("main") {
-        let _ = main_win.set_always_on_top(settings.always_on_top);
-        let _ = main_win.set_skip_taskbar(settings.skip_taskbar);
+        if settings.always_on_top != current.always_on_top {
+            let _ = main_win.set_always_on_top(settings.always_on_top);
+        }
+        if settings.skip_taskbar != current.skip_taskbar {
+            let _ = main_win.set_skip_taskbar(settings.skip_taskbar);
+        }
     }
     if let Some(cf) = state.cloudflare.get() {
         cf.update_sources(effective_mqtt_sources(&settings));
@@ -111,8 +128,14 @@ fn save_settings(
             toggle_passthrough: settings.hotkey_toggle_passthrough.clone(),
         });
     }
-    storage::save_settings(&app, &settings)?;
-    let _ = app.emit("ghost://settings-updated", &settings);
+    *current = settings;
+    drop(current);
+    let peer = if window.label() == "main" {
+        "settings"
+    } else {
+        "main"
+    };
+    let _ = app.emit_to(peer, "ghost://settings-updated", &patch);
     Ok(())
 }
 
@@ -179,7 +202,7 @@ fn resolve_net_cfg(settings: &GhostSettings) -> CloudflareConfig {
 
 #[tauri::command]
 async fn fetch_rss_feed(app: AppHandle, feed: RssFeedConfig, max_items: usize) -> RssFetchResult {
-    let settings = storage::load_settings(&app);
+    let settings = app.state::<AppRuntime>().settings.lock().unwrap().clone();
     let net_cfg = resolve_net_cfg(&settings);
     rss::fetch_single_feed(&feed, max_items, &net_cfg).await
 }
@@ -190,7 +213,7 @@ async fn fetch_all_rss_feeds(
     feeds: Vec<RssFeedConfig>,
     max_items: usize,
 ) -> Vec<RssFetchResult> {
-    let settings = storage::load_settings(&app);
+    let settings = app.state::<AppRuntime>().settings.lock().unwrap().clone();
     let net_cfg = resolve_net_cfg(&settings);
     rss::fetch_all_feeds(feeds, max_items, net_cfg).await
 }
@@ -200,7 +223,7 @@ async fn fetch_okx_tickers(
     app: AppHandle,
     symbols: Option<Vec<OkxTickerItemConfig>>,
 ) -> OkxMarketSnapshot {
-    let settings = storage::load_settings(&app);
+    let settings = app.state::<AppRuntime>().settings.lock().unwrap().clone();
     let net_cfg = resolve_net_cfg(&settings);
     let list = symbols.unwrap_or(settings.okx_tickers);
     market::fetch_okx_market_snapshot(&list, &net_cfg).await
@@ -220,7 +243,10 @@ async fn cloudflare_send_test(
 }
 
 #[tauri::command]
-async fn cloudflare_fetch_messages(config: CloudflareConfig, limit: usize) -> CloudflareActionResult {
+async fn cloudflare_fetch_messages(
+    config: CloudflareConfig,
+    limit: usize,
+) -> CloudflareActionResult {
     cloudflare::fetch_recent_messages(&config, limit).await
 }
 
@@ -265,7 +291,14 @@ fn dock_window(
     target_monitor: Option<String>,
 ) -> Result<WindowState, String> {
     let main_win = resolve_main_window(&app)?;
-    let preferred = target_monitor.unwrap_or_else(|| storage::load_settings(&app).target_monitor);
+    let preferred = target_monitor.unwrap_or_else(|| {
+        app.state::<AppRuntime>()
+            .settings
+            .lock()
+            .unwrap()
+            .target_monitor
+            .clone()
+    });
     let state = window_ctrl::dock_to_edge(&main_win, &edge, offset_ratio, Some(&preferred))?;
     let _ = storage::save_window_state(&app, &state);
     Ok(state)
@@ -374,7 +407,7 @@ fn drag_docked_pill(
     start_cx: i32,
     start_cy: i32,
 ) -> Result<f32, String> {
-    let settings = storage::load_settings(&app);
+    let settings = app.state::<AppRuntime>().settings.lock().unwrap().clone();
     window_ctrl::drag_docked_pill_step(
         &window,
         &edge,
@@ -408,7 +441,8 @@ pub fn run() {
     let runtime_for_setup = Arc::clone(&window_runtime);
 
     let app_runtime = AppRuntime {
-        monitor: SystemMonitorHandle::new(),
+        monitor: OnceLock::new(),
+        settings: Mutex::new(GhostSettings::default()),
         window_runtime,
         registered_agents: Mutex::new(HashSet::new()),
         cloudflare: OnceLock::new(),
@@ -424,7 +458,12 @@ pub fn run() {
                 single_instance::start_wake_listener(handle.clone(), guard);
             }
 
-            let settings = storage::load_settings(&handle);
+            let mut settings = storage::load_settings(&handle);
+            settings.click_through = false;
+            if let Ok(enabled) = storage::get_launch_on_startup() {
+                settings.launch_on_startup = enabled;
+            }
+            *app.state::<AppRuntime>().settings.lock().unwrap() = settings.clone();
 
             if let Some(window) = app.get_webview_window("main") {
                 window_ctrl::restore_window_state(&handle, &window);
@@ -432,7 +471,8 @@ pub fn run() {
                 let _ = window.set_skip_taskbar(settings.skip_taskbar);
             }
 
-            let cf_manager = CloudflareManager::start(handle.clone(), effective_mqtt_sources(&settings));
+            let cf_manager =
+                CloudflareManager::start(handle.clone(), effective_mqtt_sources(&settings));
             let _ = app.state::<AppRuntime>().cloudflare.set(cf_manager);
 
             let hk_manager = HotkeyManager::start(
@@ -451,7 +491,6 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            greet,
             get_system_metrics,
             register_external_agent,
             unregister_external_agent,

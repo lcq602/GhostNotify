@@ -6,17 +6,24 @@ import {
   normalizeMessage,
   PRIORITY_ORDER,
 } from '../services/messageTransport';
-import { safeEmit, safeInvoke, safeListen } from '../services/tauriBridge';
+import { extractRssDedupKeys, isRssMessage, pruneStoredMessages, webLink } from '../utils/messageData';
+import { isTauriRuntime, safeEmit, safeInvoke, safeListen } from '../services/tauriBridge';
 import { soundPlayer } from '../composables/useSound';
-import { settingsState } from './settings';
+import { settingsState, isQuiet } from './settings';
 
 const STORAGE_KEY = 'ghostdisplay.messages.v1';
 const RSS_SEEN_STORAGE_KEY = 'ghostdisplay.rss_seen.v1';
 const MAX_RSS_SEEN_KEYS = 2000;
-const MAX_STORED_MESSAGES = 200;
+let rssSync = null;
 
 export const messagesState = reactive({
   items: [],
+  removed: [],
+  dueId: null,
+  saveError: '',
+  page: 1,
+  pinnedOnly: false,
+  scheduledOnly: false,
   activeCategory: 'all',
   unreadOnly: false,
   searchQuery: '',
@@ -52,39 +59,6 @@ let unlistenPush = null;
 let unlistenCrossWin = [];
 let transportClient = null;
 let rssTimer = null;
-
-function isRssMessage(raw) {
-  return Boolean(
-    raw &&
-      (String(raw.id || '').startsWith('rss_') ||
-        raw.metadata?.feed_url ||
-        raw.metadata?.feed_id),
-  );
-}
-
-function normalizeRssLink(rawLink) {
-  const s = String(rawLink || '').trim();
-  if (!s) return '';
-  try {
-    const u = new URL(s);
-    u.hash = '';
-    return u.toString();
-  } catch {
-    return s;
-  }
-}
-
-function extractRssDedupKeys(msg) {
-  if (!isRssMessage(msg)) return [];
-  const keys = [];
-  if (msg.id) keys.push(String(msg.id));
-  const link = normalizeRssLink(msg.metadata?.link);
-  if (link) keys.push(`link:${link}`);
-  const feedKey = String(msg.metadata?.feed_url || msg.source || '').trim();
-  const title = String(msg.title || '').trim();
-  if (title) keys.push(`title:${feedKey}::${title}`);
-  return keys;
-}
 
 function persistSeenRssKeys(immediate = false) {
   const list = Array.from(seenRssKeys);
@@ -174,22 +148,38 @@ function scheduleAutoReadTimer(msg) {
 }
 
 function persistMessages(immediate = false) {
+  clearTimeout(saveTimer);
+  if (!immediate) {
+    saveTimer = setTimeout(() => persistMessages(true), 250);
+    return;
+  }
+  saveTimer = null;
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(messagesState.items));
+    messagesState.saveError = '';
   } catch {
-    // ignore
+    if (!isTauriRuntime()) messagesState.saveError = '浏览器存储空间不足';
   }
-  if (saveTimer) {
-    clearTimeout(saveTimer);
-    saveTimer = null;
+  if (isTauriRuntime()) {
+    safeInvoke('save_messages', { messages: messagesState.items }).catch(() => {
+      messagesState.saveError = '消息文件保存失败';
+    });
   }
-  if (immediate) {
-    safeInvoke('save_messages', { messages: messagesState.items }, null).catch(() => {});
-  } else {
-    saveTimer = setTimeout(() => {
-      safeInvoke('save_messages', { messages: messagesState.items }, null).catch(() => {});
-    }, 250);
+}
+
+function flushMessages() {
+  if (saveTimer) persistMessages(true);
+  if (saveSeenTimer) persistSeenRssKeys(true);
+}
+
+function replaceItems(items) {
+  messagesState.items = pruneStoredMessages(items);
+  if (items.length <= 200) return;
+  const kept = new Set(messagesState.items.map(m => m.id));
+  for (const id of autoReadTimers.keys()) {
+    if (!kept.has(id)) clearAutoReadTimer(id);
   }
+  if (!kept.has(messagesState.selectedId)) messagesState.selectedId = null;
 }
 
 export function onNewMessageArrived(callback) {
@@ -197,41 +187,80 @@ export function onNewMessageArrived(callback) {
   return () => onIncomingHooks.delete(callback);
 }
 
-function pruneStoredMessages(list) {
-  if (!Array.isArray(list) || list.length <= MAX_STORED_MESSAGES) return list;
-  // Keep unread & pinned messages first, then newest read entries up to MAX_STORED_MESSAGES
-  const priorityKeep = [];
-  const readRest = [];
-  for (const item of list) {
-    if (!item.read || item.pinned) {
-      priorityKeep.push(item);
-    } else {
-      readRest.push(item);
-    }
-  }
-  const remainingSlots = Math.max(0, MAX_STORED_MESSAGES - priorityKeep.length);
-  const keptRead = readRest
-    .sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0))
-    .slice(0, remainingSlots);
-  return [...priorityKeep.slice(0, MAX_STORED_MESSAGES), ...keptRead].sort(
-    (a, b) => (b.timestamp || 0) - (a.timestamp || 0),
-  );
+let reminderTimer;
+let toastTimer;
+export const scheduledCount = computed(() => messagesState.items.filter(m => m.snoozed_until).length);
+
+export function scheduleReminder(id, minutes) {
+  const msg = messagesState.items.find(m => m.id === id);
+  if (!msg) return;
+  clearAutoReadTimer(id);
+  msg.durationSec = 0;
+  msg.snoozed_until = minutes > 0 ? Date.now() + minutes * 60000 : 0;
+  msg.read = Boolean(msg.snoozed_until);
+  if (messagesState.selectedId === id) messagesState.selectedId = null;
+  persistMessages(true);
 }
 
-export function addMessage(rawMsg) {
+// Keep one timer for the nearest reminder. Recheck after sleep or clock changes.
+function checkReminders() {
+  clearTimeout(reminderTimer);
+  const now = Date.now();
+  let next = Infinity;
+  const due = [];
+  for (const msg of messagesState.items) {
+    if (!msg.snoozed_until) continue;
+    if (msg.snoozed_until > now) {
+      next = Math.min(next, msg.snoozed_until);
+      continue;
+    }
+    msg.snoozed_until = 0;
+    msg.timestamp = now;
+    msg.read = false;
+    due.push(msg);
+  }
+  if (due.length) {
+    persistMessages(true);
+    if (!isQuiet()) {
+      messagesState.dueId = due[0].id;
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => { messagesState.dueId = null; }, 12000);
+      if (settingsState.sound_enabled) soundPlayer.play(due[0].priority);
+      onIncomingHooks.forEach(cb => cb(due[0], true));
+    }
+  }
+  if (next !== Infinity) reminderTimer = setTimeout(checkReminders, Math.min(60000, next - now));
+}
+
+export function addMessage(rawMsg, delayMinutes = 0) {
   const msg = normalizeMessage(rawMsg, settingsState.message_categories);
+  msg.snoozed_until = delayMinutes > 0 ? Date.now() + delayMinutes * 60000 : 0;
+  if (msg.snoozed_until) msg.read = true;
   const existingIdx = messagesState.items.findIndex((m) => m.id === msg.id);
   if (existingIdx >= 0) {
-    messagesState.items[existingIdx] = msg;
-  } else {
-    messagesState.items = pruneStoredMessages([msg, ...messagesState.items]);
+    // A reconnect or history sync may replay an event. Keep local actions and timers.
+    const existing = messagesState.items[existingIdx];
+    Object.assign(existing, msg, {
+      snoozed_until: existing.snoozed_until,
+      read: existing.read, pinned: existing.pinned, durationSec: existing.durationSec,
+      timestamp: rawMsg.timestamp == null && rawMsg.createdAt == null && rawMsg.created_at == null
+        ? existing.timestamp : msg.timestamp,
+    });
+    persistMessages();
+    return existing;
   }
+  replaceItems([msg, ...messagesState.items]);
+  if (!messagesState.items.some(m => m.id === msg.id)) return msg;
   scheduleAutoReadTimer(msg);
-  if (!msg.read && settingsState.sound_enabled) {
+  if (msg.snoozed_until > 0) {
+    persistMessages(true);
+    return msg;
+  }
+  if (!isQuiet() && !msg.read && settingsState.sound_enabled) {
     soundPlayer.play(msg.priority);
   }
   persistMessages();
-  onIncomingHooks.forEach((cb) => cb(msg));
+  if (!isQuiet() && !msg.read) onIncomingHooks.forEach((cb) => cb(msg));
   return msg;
 }
 
@@ -241,14 +270,16 @@ export function triggerSimulatedMessage() {
 
 export function markAsRead(id, read = true) {
   const target = messagesState.items.find((m) => m.id === id);
-  if (target) {
+  if (target && !target.snoozed_until && target.read !== read) {
     target.read = read;
+    target.durationSec = 0;
     if (read) clearAutoReadTimer(id);
     persistMessages(true);
   }
 }
 
 export function markAllRead() {
+  if (!unreadCount.value) return;
   messagesState.items = messagesState.items.map((m) => {
     clearAutoReadTimer(m.id);
     return m.read ? m : { ...m, read: true };
@@ -280,21 +311,7 @@ export function clearSourceRead(sourceKey) {
     clearReadMessages();
     return;
   }
-  const before = messagesState.items.length;
-  messagesState.items = messagesState.items.filter((m) => {
-    const match = getMessageSourceKey(m) === sourceKey;
-    if (match && m.read) {
-      clearAutoReadTimer(m.id);
-      return false;
-    }
-    return true;
-  });
-  if (messagesState.items.length !== before) {
-    if (messagesState.selectedId && !messagesState.items.some((m) => m.id === messagesState.selectedId)) {
-      messagesState.selectedId = null;
-    }
-    persistMessages(true);
-  }
+  removeMessages(m => m.read && !m.snoozed_until && !m.pinned && getMessageSourceKey(m) === sourceKey);
 }
 
 export function togglePinMessage(id) {
@@ -305,24 +322,37 @@ export function togglePinMessage(id) {
   }
 }
 
-export function deleteMessage(id) {
-  clearAutoReadTimer(id);
-  messagesState.items = messagesState.items.filter((m) => m.id !== id);
-  if (messagesState.selectedId === id) {
-    messagesState.selectedId = null;
-  }
+let undoTimer = null;
+
+function removeMessages(predicate) {
+  const removed = messagesState.items.filter(predicate);
+  if (!removed.length) return;
+  const ids = new Set(removed.map(m => m.id));
+  ids.forEach(clearAutoReadTimer);
+  messagesState.items = messagesState.items.filter(m => !ids.has(m.id));
+  if (ids.has(messagesState.selectedId)) messagesState.selectedId = null;
+  messagesState.removed = removed;
+  clearTimeout(undoTimer);
+  undoTimer = setTimeout(() => { messagesState.removed = []; }, 7000);
   persistMessages(true);
 }
 
-export function clearReadMessages() {
-  messagesState.items.forEach((m) => {
-    if (m.read) clearAutoReadTimer(m.id);
-  });
-  messagesState.items = messagesState.items.filter((m) => !m.read);
-  if (messagesState.selectedId && !messagesState.items.some((m) => m.id === messagesState.selectedId)) {
-    messagesState.selectedId = null;
-  }
+export function undoRemove() {
+  clearTimeout(undoTimer);
+  const current = new Set(messagesState.items.map(m => m.id));
+  const restored = messagesState.removed.filter(m => !current.has(m.id));
+  messagesState.removed = [];
+  if (!restored.length) return;
+  replaceItems([...messagesState.items, ...restored]);
   persistMessages(true);
+}
+
+export function deleteMessage(id) {
+  removeMessages(m => m.id === id);
+}
+
+export function clearReadMessages() {
+  removeMessages(m => m.read && !m.snoozed_until && !m.pinned);
 }
 
 export const unreadCount = computed(
@@ -393,7 +423,7 @@ export const sourceFilterTabs = computed(() => {
 
   const tabs = [{ id: 'all', label: '全部', kind: 'all', unreadCount: totalUnread }];
   for (const sub of settingsState.mqtt_sources || []) {
-    if (sub && sub.id) {
+    if (sub?.id && (sub.worker_url || unreadMap.has(`mqtt:${sub.id}`))) {
       const id = `mqtt:${sub.id}`;
       tabs.push({
         id,
@@ -426,7 +456,7 @@ export const sourceFilterTabs = computed(() => {
   return tabs;
 });
 
-export const filteredMessages = computed(() => {
+export const matchingMessages = computed(() => {
   const q = String(messagesState.searchQuery || '').trim().toLowerCase();
   const list = messagesState.items.filter((item) => {
     if (
@@ -435,6 +465,8 @@ export const filteredMessages = computed(() => {
     ) {
       return false;
     }
+    if (Boolean(item.snoozed_until) !== messagesState.scheduledOnly) return false;
+    if (messagesState.pinnedOnly && !item.pinned) return false;
     if (messagesState.unreadOnly && item.read) {
       return false;
     }
@@ -446,7 +478,8 @@ export const filteredMessages = computed(() => {
   });
 
   // Sort: Pinned first -> Critical unread priority boost -> Newest first
-  const sorted = [...list].sort((a, b) => {
+  return list.sort((a, b) => {
+    if (messagesState.scheduledOnly) return a.snoozed_until - b.snoozed_until;
     if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
     const aUrgent = !a.read && a.priority === 'critical' ? 1 : 0;
     const bUrgent = !b.read && b.priority === 'critical' ? 1 : 0;
@@ -454,9 +487,11 @@ export const filteredMessages = computed(() => {
     if (b.timestamp !== a.timestamp) return b.timestamp - a.timestamp;
     return (PRIORITY_ORDER[b.priority] || 0) - (PRIORITY_ORDER[a.priority] || 0);
   });
+});
 
+export const filteredMessages = computed(() => {
   const limit = Math.max(1, Number(settingsState.max_visible_messages) || 12);
-  return sorted.slice(0, limit);
+  return matchingMessages.value.slice(0, limit * messagesState.page);
 });
 
 export const selectedMessage = computed(
@@ -498,6 +533,7 @@ function mergeIncomingBatch(rawMessages, options = {}) {
 
   for (const raw of rawMessages) {
     const msg = normalizeMessage(raw, settingsState.message_categories);
+    msg.snoozed_until = 0;
     const rssKeys = extractRssDedupKeys(msg);
     if (existingIds.has(msg.id) || rssKeys.some((k) => seenRssKeys.has(k))) {
       continue;
@@ -511,13 +547,14 @@ function mergeIncomingBatch(rawMessages, options = {}) {
   }
 
   if (rssKeysUpdated) {
-    persistSeenRssKeys(true);
+    persistSeenRssKeys();
   }
 
   if (newlyAdded.length > 0) {
-    messagesState.items = pruneStoredMessages([...newlyAdded, ...messagesState.items]);
-    newlyAdded.forEach((m) => scheduleAutoReadTimer(m));
-    const isSilentBatch = silent || newlyAdded.every((m) => isRssMessage(m));
+    replaceItems([...newlyAdded, ...messagesState.items]);
+    const kept = new Set(messagesState.items.map(m => m.id));
+    newlyAdded.filter(m => kept.has(m.id)).forEach(scheduleAutoReadTimer);
+    const isSilentBatch = isQuiet() || silent || newlyAdded.every((m) => isRssMessage(m));
     if (!isSilentBatch && settingsState.sound_enabled) {
       soundPlayer.play(newlyAdded[0].priority);
     }
@@ -589,7 +626,7 @@ export async function fetchCloudflareHistory(limit = 15, sourceConfig = null) {
         settingsState.message_categories,
       ),
     );
-    mergeIncomingBatch(msgs);
+    await ingestHistory(msgs);
   }
   return res;
 }
@@ -601,8 +638,22 @@ function emitRssStatus() {
   }).catch(() => {});
 }
 
-export async function syncRssFeeds() {
-  const feeds = (settingsState.rss_feeds || []).filter((f) => f.enabled && f.url);
+// The settings window has no message cache. Only the main window owns history.
+async function ingestHistory(items) {
+  if (!items?.length) return 0;
+  if (initialized) return mergeIncomingBatch(items, { silent: true });
+  await safeEmit('ghost://import-history', items);
+  return items.length;
+}
+
+export function syncRssFeeds() {
+  if (!rssSync) rssSync = fetchRssFeeds().finally(() => { rssSync = null; });
+  return rssSync;
+}
+
+async function fetchRssFeeds() {
+  const feeds = (settingsState.rss_feeds || []).filter(f => f.enabled && f.url).map(f => ({ ...f }));
+  const requested = new Map(feeds.map(f => [f.id, f.url]));
   if (feeds.length === 0) {
     messagesState.rssStatus.state = 'idle';
     messagesState.rssStatus.error = '';
@@ -630,12 +681,14 @@ export async function syncRssFeeds() {
     );
 
     let totalAdded = 0;
+    const active = new Map(settingsState.rss_feeds.filter(f => f.enabled).map(f => [f.id, f.url]));
     const errors = [];
     const now = Date.now();
-    const updatedStatuses = { ...(messagesState.rssStatus.feedStatuses || {}) };
+    const updatedStatuses = {};
 
     if (Array.isArray(results)) {
       for (const res of results) {
+        if (!active.has(res.feed_id) || active.get(res.feed_id) !== requested.get(res.feed_id)) continue;
         const addedCount =
           Array.isArray(res?.messages) && res.messages.length > 0
             ? mergeIncomingBatch(res.messages, { silent: true })
@@ -745,7 +798,7 @@ export function updateRssFeed(id, patch = {}) {
 
 export function saveRssFeedDirect({ url, name = '', category = 'news', priority = 'normal' }) {
   const cleanUrl = String(url || '').trim();
-  if (!cleanUrl) return null;
+  if (!webLink(cleanUrl)) return null;
   const feed = {
     id: `rss_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
     name: String(name || '').trim() || cleanUrl,
@@ -760,7 +813,7 @@ export function saveRssFeedDirect({ url, name = '', category = 'news', priority 
 
 export async function addAndTestRssFeed({ url, name = '', category = 'news', priority = 'normal' }) {
   const cleanUrl = String(url || '').trim();
-  if (!cleanUrl) {
+  if (!webLink(cleanUrl)) {
     throw new Error('请输入有效的 RSS / Atom 订阅链接');
   }
 
@@ -791,15 +844,14 @@ export async function addAndTestRssFeed({ url, name = '', category = 'news', pri
     throw new Error(res.error);
   }
 
+  if (!res) throw new Error('请在桌面端测试订阅，或选择直接保存');
   if (!feed.name) {
     feed.name = res?.feed_title || cleanUrl;
   }
 
   settingsState.rss_feeds = [...(settingsState.rss_feeds || []), feed];
 
-  const added = Array.isArray(res?.messages)
-    ? mergeIncomingBatch(res.messages, { silent: true })
-    : 0;
+  const added = await ingestHistory(res.messages);
   messagesState.rssStatus.state = 'done';
   messagesState.rssStatus.lastSyncAt = Date.now();
   messagesState.rssStatus.lastAdded = added;
@@ -823,6 +875,10 @@ function scheduleRssPolling() {
   rssTimer = window.setInterval(() => {
     syncRssFeeds();
   }, intervalMin * 60 * 1000);
+}
+
+function trackWatch(...args) {
+  unlistenCrossWin.push(watch(...args));
 }
 
 export async function initMessagesStore() {
@@ -851,13 +907,26 @@ export async function initMessagesStore() {
   }
 
   if (Array.isArray(loaded)) {
-    messagesState.items = loaded.map((item) => normalizeMessage(item, settingsState.message_categories));
+    const unique = new Map();
+    for (const item of loaded) {
+      if (!item || typeof item !== 'object') continue;
+      const msg = normalizeMessage(item, settingsState.message_categories);
+      if (!unique.has(msg.id)) unique.set(msg.id, msg);
+    }
+    replaceItems([...unique.values()]);
   } else {
     messagesState.items = createInitialSeedMessages();
     persistMessages(true);
   }
 
-  watch(sourceFilterTabs, (tabs) => {
+  trackWatch(() => messagesState.items.map(m => m.snoozed_until), checkReminders, { immediate: true });
+  window.addEventListener('pagehide', flushMessages);
+  unlistenCrossWin.push(await safeListen('ghost://import-history', ({ payload }) => {
+    if (Array.isArray(payload)) mergeIncomingBatch(payload, { silent: true });
+  }));
+  trackWatch(() => [messagesState.activeCategory, messagesState.unreadOnly, messagesState.pinnedOnly, messagesState.scheduledOnly, messagesState.searchQuery, settingsState.max_visible_messages],
+    () => { messagesState.page = 1; });
+  trackWatch(sourceFilterTabs, (tabs) => {
     if (!tabs.some((c) => c.id === messagesState.activeCategory)) {
       messagesState.activeCategory = 'all';
     }
@@ -910,7 +979,7 @@ export async function initMessagesStore() {
   });
   unlistenCrossWin.push(uCfStatus, uCfMsg);
 
-  watch(
+  trackWatch(
     () => [settingsState.ws_endpoint, settingsState.ws_auto_connect, settingsState.http_endpoint, settingsState.http_poll_interval_sec],
     () => connectTransportFromSettings(),
   );
@@ -920,7 +989,7 @@ export async function initMessagesStore() {
     syncRssFeeds();
   }
 
-  watch(
+  trackWatch(
     () => [settingsState.rss_feeds, settingsState.rss_poll_interval_min],
     () => scheduleRssPolling(),
     { deep: true },
@@ -954,7 +1023,7 @@ export async function initMessagesStore() {
   });
   unlistenCrossWin.push(uCfReconnect, uDemo, uRssSync, uRssSyncOne, uCfQuery, uRssQuery);
 
-  watch(
+  trackWatch(
     [unreadCount, () => messagesState.cloudflareStatus?.status],
     ([u, cf]) => {
       safeInvoke('update_tray_tooltip', { unreadCount: u || 0, cfStatus: cf || 'disconnected' }, null).catch(() => {});
@@ -992,4 +1061,14 @@ export function destroyMessagesStore() {
   autoReadTimers.forEach((handle) => window.clearTimeout(handle));
   autoReadTimers.clear();
   transportClient?.destroy();
+  transportClient = null;
+  window.removeEventListener('pagehide', flushMessages);
+  clearTimeout(undoTimer);
+  clearTimeout(reminderTimer);
+  clearTimeout(toastTimer);
+  messagesState.dueId = null;
+  messagesState.removed = [];
+  seenRssKeys.clear();
+  onIncomingHooks.clear();
+  initialized = false;
 }

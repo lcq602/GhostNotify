@@ -47,7 +47,7 @@ function pctToneClass(quote) {
 </script>
 
 <template>
-  <div class="system-overview">
+  <div class="system-overview ghost-scroll">
     <template v-if="isTickerMode">
       <div v-if="market.quotes.length > 0" class="ticker-grid" :class="gridColsClass">
         <div
@@ -83,7 +83,7 @@ function pctToneClass(quote) {
         </div>
       </div>
       <div v-else class="ticker-empty">
-        暂无启用的行情标的，请在设置中添加或切换显示模式
+        {{ market.loading ? '正在获取行情…' : market.error || '暂无启用的行情标的，请在设置中添加或切换显示模式' }}
       </div>
 
       <div class="telemetry-bar">
@@ -180,6 +180,8 @@ function pctToneClass(quote) {
 
 <style scoped>
 .system-overview {
+  max-height: 36vh;
+  flex-shrink: 0;
   position: relative;
   padding: 10px 14px 10px;
   border-bottom: 1px solid var(--border-hairline);

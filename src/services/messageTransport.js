@@ -1,3 +1,5 @@
+import { httpMessageId, parseTimestamp, validImage, webLink } from '../utils/messageData';
+
 export const MESSAGE_CATEGORIES = [
   { id: 'all', label: '全部' },
   { id: 'agent', label: 'Agent' },
@@ -15,6 +17,7 @@ export const PRIORITY_ORDER = {
 };
 
 export function normalizeMessage(raw = {}, knownCategories = null) {
+  if (!raw || typeof raw !== 'object') raw = {};
   const rawCat = String(raw.category || raw.type || 'custom').trim().toLowerCase();
   const configured = Array.isArray(knownCategories) ? knownCategories : [];
   const configuredMatch = configured.find(
@@ -37,7 +40,7 @@ export function normalizeMessage(raw = {}, knownCategories = null) {
     fail: 'system',
     custom: 'custom',
   };
-  const category = configuredMatch ? String(configuredMatch.id) : categoryMap[rawCat] || 'custom';
+  const category = configuredMatch ? String(configuredMatch.id) : Object.hasOwn(categoryMap, rawCat) ? categoryMap[rawCat] : 'custom';
 
   let priority = String(raw.priority || '').toLowerCase();
   if (!['critical', 'high', 'normal', 'low'].includes(priority)) {
@@ -46,15 +49,10 @@ export function normalizeMessage(raw = {}, knownCategories = null) {
 
   const rawText = String(raw.content || raw.message || raw.text || '');
 
-  const isValidImgUrl = (val) => {
-    const s = String(val || '').trim();
-    return s.startsWith('https://') || s.startsWith('http://') || s.startsWith('data:image/');
-  };
-
   const imageSet = [];
   const pushImg = (candidate) => {
     const s = String(candidate || '').trim();
-    if (imageSet.length >= 4 || !isValidImgUrl(s)) return;
+    if (imageSet.length >= 4 || !s || !validImage(s)) return;
     if (!imageSet.includes(s)) imageSet.push(s);
   };
 
@@ -76,69 +74,33 @@ export function normalizeMessage(raw = {}, knownCategories = null) {
   }
 
   return {
-    id: String(raw.id || `msg_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`),
+    id: String(raw.id === 0 ? 0 : raw.id || `msg_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`),
     title: String(raw.title || raw.source || '未命名消息'),
     content: rawText,
     source: String(raw.source || 'GhostDisplay'),
     category,
     priority,
-    timestamp: Number(raw.timestamp || raw.createdAt || raw.created_at) || Date.now(),
+    timestamp: parseTimestamp(raw.timestamp ?? raw.createdAt ?? raw.created_at),
     read: Boolean(raw.read),
+    snoozed_until: parseTimestamp(raw.snoozed_until, 0),
     pinned: Boolean(raw.pinned),
-    durationSec: raw.durationSec !== undefined ? Number(raw.durationSec) : 0,
+    durationSec: Math.min(86400, Math.max(0, Number(raw.durationSec) || 0)),
     images: imageSet,
     metadata: raw.metadata ?? (raw.channel ? { channel: raw.channel, seq: raw.seq } : null),
   };
 }
 
 export function createInitialSeedMessages() {
-  const now = Date.now();
-  return [
-    normalizeMessage({
-      id: 'msg_seed_001',
-      title: 'Codex Refactor Worker 已完成静态检查',
-      content: '核心窗口控制模块与系统采集线程通过编译校验，未发现数据竞争或阻塞调用。',
-      source: 'Agent Runtime',
-      category: 'agent',
-      priority: 'high',
-      timestamp: now - 3 * 60 * 1000,
-      read: false,
-      pinned: false,
-    }),
-    normalizeMessage({
-      id: 'msg_seed_002',
-      title: 'AI 行业最新动态：端侧多模态推理提速',
-      content: '新一代本地 NPU 量化推理管线发布，桌面轻量 Agent 响应延迟降至 120ms 以内。',
-      source: 'AI News',
-      category: 'news',
-      priority: 'normal',
-      timestamp: now - 16 * 60 * 1000,
-      read: false,
-      pinned: false,
-    }),
-    normalizeMessage({
-      id: 'msg_seed_003',
-      title: '订阅与本地消息流就绪',
-      content: '可在设置中自定义新闻分类名称、新增分类或配置 RSS 与 MQTT 推送。',
-      source: 'System Info',
-      category: 'news',
-      priority: 'normal',
-      timestamp: now - 42 * 60 * 1000,
-      read: true,
-      pinned: false,
-    }),
-    normalizeMessage({
-      id: 'msg_seed_004',
-      title: '构建流水线待机中',
-      content: 'Rust + Tauri v2 桌面端构建配置已就绪，可通过 Cargo 与 Vite 进行增量编译。',
-      source: 'Dev CI',
-      category: 'dev',
-      priority: 'low',
-      timestamp: now - 95 * 60 * 1000,
-      read: true,
-      pinned: false,
-    }),
+  const tips = [
+    ['欢迎使用 GhostDisplay', '用右上角的 + 写一条本地提醒。点击消息查看详情，按 Esc 返回列表。'],
+    ['接入你的消息源', '在设置中添加 RSS 订阅或配置消息中转服务。右键点击来源标签即可手动同步。'],
+    ['快速找到重要消息', '按 Ctrl+F 搜索标题、来源和正文。置顶后，清理已读时会保留这条消息。'],
+    ['收起看板，留出桌面空间', '点击顶部箭头收起看板。默认快捷键 Alt+G 可以再次展开。'],
   ];
+  return tips.map(([title, content], index) => normalizeMessage({
+    id: 'msg_seed_00' + (index + 1), title, content, source: '使用指南', category: 'system',
+    timestamp: Date.now() - index * 60000, read: index > 1,
+  }));
 }
 
 const SAMPLE_TEMPLATES = [
@@ -195,156 +157,135 @@ export class MessageTransportClient {
     this.onStatusChange = onStatusChange;
     this.ws = null;
     this.wsUrl = '';
-    this.httpTimer = null;
+    this.wsRetries = 0;
+    this.httpUrl = '';
     this.seenHttpIds = new Set();
-    this.status = {
-      wsState: 'idle', // idle | connecting | connected | error
-      wsError: '',
-      httpState: 'idle', // idle | active | error
-      httpError: '',
-    };
+    this.status = { wsState: 'idle', wsError: '', httpState: 'idle', httpError: '' };
   }
 
-  emitStatus() {
+  update(patch) {
+    Object.assign(this.status, patch);
     this.onStatusChange?.({ ...this.status });
   }
 
   connectWebSocket(url) {
-    this.disconnectWebSocket();
     const target = String(url || '').trim();
-    if (!target) {
-      this.status.wsState = 'idle';
-      this.status.wsError = '';
-      this.emitStatus();
+    if (target === this.wsUrl && this.ws) return;
+    this.disconnectWebSocket();
+    if (!target) return;
+    this.wsUrl = target;
+    this.openSocket();
+  }
+
+  openSocket() {
+    this.update({ wsState: 'connecting', wsError: '' });
+    let ws;
+    try {
+      const url = new URL(this.wsUrl);
+      if (!['ws:', 'wss:'].includes(url.protocol)) throw new Error();
+      ws = new WebSocket(url.href);
+    } catch {
+      this.update({ wsState: 'error', wsError: '请输入有效的 ws:// 或 wss:// 地址' });
       return;
     }
-
-    this.wsUrl = target;
-    this.status.wsState = 'connecting';
-    this.status.wsError = '';
-    this.emitStatus();
-
-    try {
-      const ws = new WebSocket(target);
-      this.ws = ws;
-
-      ws.onopen = () => {
-        this.status.wsState = 'connected';
-        this.status.wsError = '';
-        this.emitStatus();
-      };
-
-      ws.onmessage = (event) => {
-        try {
-          const payload = JSON.parse(event.data);
-          const list = Array.isArray(payload) ? payload : [payload];
-          list.forEach((item) => {
-            if (item && (item.title || item.content)) {
-              this.onMessage?.(normalizeMessage(item));
-            }
-          });
-        } catch {
-          // Plain text fallback
-          if (typeof event.data === 'string' && event.data.trim()) {
-            this.onMessage?.(
-              normalizeMessage({
-                title: 'WebSocket 消息',
-                content: event.data.trim(),
-                source: 'WebSocket',
-                category: 'custom',
-                priority: 'normal',
-              }),
-            );
-          }
-        }
-      };
-
-      ws.onerror = () => {
-        this.status.wsState = 'error';
-        this.status.wsError = 'WebSocket 连接异常';
-        this.emitStatus();
-      };
-
-      ws.onclose = () => {
-        if (this.ws === ws) {
-          this.ws = null;
-          if (this.status.wsState !== 'error') {
-            this.status.wsState = 'idle';
-          }
-          this.emitStatus();
-        }
-      };
-    } catch (err) {
-      this.status.wsState = 'error';
-      this.status.wsError = err?.message || '无效的 WebSocket 地址';
-      this.emitStatus();
-    }
+    this.ws = ws;
+    ws.onopen = () => {
+      if (this.ws !== ws) return;
+      this.wsRetries = 0;
+      this.update({ wsState: 'connected', wsError: '' });
+    };
+    ws.onmessage = ({ data }) => {
+      if (this.ws !== ws || typeof data !== 'string' || !data.trim()) return;
+      let payload;
+      try {
+        payload = JSON.parse(data);
+      } catch {
+        payload = data;
+      }
+      if (typeof payload === 'string') {
+        payload = { title: 'WebSocket 消息', content: payload.trim(), source: 'WebSocket' };
+      }
+      for (const item of messageList(payload)) this.onMessage?.(item);
+    };
+    ws.onerror = () => {
+      if (this.ws === ws) this.update({ wsState: 'error', wsError: 'WebSocket 连接异常' });
+    };
+    ws.onclose = () => {
+      if (this.ws !== ws) return;
+      this.ws = null;
+      const seconds = Math.min(30, 2 ** this.wsRetries++);
+      this.wsTimer = setTimeout(() => this.openSocket(), seconds * 1000);
+      this.update({ wsState: 'error', wsError: `连接已断开，${seconds} 秒后重试` });
+    };
   }
 
   disconnectWebSocket() {
-    if (this.ws) {
-      const current = this.ws;
-      this.ws = null;
-      try {
-        current.close();
-      } catch {
-        // ignore
-      }
-    }
-    this.status.wsState = 'idle';
-    this.status.wsError = '';
-    this.emitStatus();
+    clearTimeout(this.wsTimer);
+    const previous = this.ws;
+    this.ws = null;
+    this.wsUrl = '';
+    this.wsRetries = 0;
+    previous?.close();
+    this.update({ wsState: 'idle', wsError: '' });
   }
 
   configureHttpPolling(url, intervalSec = 15) {
+    const target = webLink(url);
+    const ms = Math.min(86400, Math.max(5, Number(intervalSec) || 15)) * 1000;
+    if (this.httpUrl === target && this.intervalMs === ms && target) return;
+    if (this.httpUrl !== target) this.seenHttpIds.clear();
     this.stopHttpPolling();
-    const target = String(url || '').trim();
     if (!target) {
-      this.status.httpState = 'idle';
-      this.status.httpError = '';
-      this.emitStatus();
+      if (url) this.update({ httpState: 'error', httpError: '请输入有效的 HTTP 或 HTTPS 地址' });
       return;
     }
+    this.httpUrl = target;
+    this.intervalMs = ms;
+    this.poll();
+  }
 
-    const poll = async () => {
-      try {
-        const res = await fetch(target, { headers: { Accept: 'application/json' } });
-        if (!res.ok) {
-          throw new Error(`HTTP ${res.status}`);
-        }
-        const data = await res.json();
-        const items = Array.isArray(data) ? data : Array.isArray(data?.messages) ? data.messages : [data];
-        items.forEach((item) => {
-          if (!item || (!item.title && !item.content)) return;
-          const msg = normalizeMessage(item);
-          if (!this.seenHttpIds.has(msg.id)) {
-            this.seenHttpIds.add(msg.id);
-            this.onMessage?.(msg);
-          }
-        });
-        this.status.httpState = 'active';
-        this.status.httpError = '';
-      } catch (err) {
-        this.status.httpState = 'error';
-        this.status.httpError = err?.message || 'HTTP 拉取失败';
+  async poll() {
+    const controller = new AbortController();
+    this.request = controller;
+    const timeout = setTimeout(() => controller.abort(), 15000);
+    try {
+      const res = await fetch(this.httpUrl, {
+        headers: { Accept: 'application/json' },
+        signal: controller.signal,
+        cache: 'no-store',
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      if (this.request !== controller || controller.signal.aborted) return;
+      for (const item of messageList(data)) {
+        const id = httpMessageId(item);
+        if (this.seenHttpIds.has(id)) continue;
+        this.seenHttpIds.add(id);
+        if (this.seenHttpIds.size > 2000) this.seenHttpIds.delete(this.seenHttpIds.values().next().value);
+        this.onMessage?.({ ...item, id });
       }
-      this.emitStatus();
-    };
-
-    this.status.httpState = 'active';
-    this.emitStatus();
-    poll();
-    this.httpTimer = window.setInterval(poll, Math.max(5, Number(intervalSec) || 15) * 1000);
+      this.update({ httpState: 'active', httpError: '' });
+    } catch (err) {
+      if (this.request !== controller) return;
+      this.update({
+        httpState: 'error',
+        httpError: controller.signal.aborted ? 'HTTP 拉取超时' : err.message || 'HTTP 拉取失败',
+      });
+    } finally {
+      clearTimeout(timeout);
+      if (this.request === controller) {
+        this.request = null;
+        this.httpTimer = setTimeout(() => this.poll(), this.intervalMs);
+      }
+    }
   }
 
   stopHttpPolling() {
-    if (this.httpTimer) {
-      window.clearInterval(this.httpTimer);
-      this.httpTimer = null;
-    }
-    this.status.httpState = 'idle';
-    this.status.httpError = '';
-    this.emitStatus();
+    clearTimeout(this.httpTimer);
+    this.request?.abort();
+    this.request = null;
+    this.httpUrl = '';
+    this.update({ httpState: 'idle', httpError: '' });
   }
 
   destroy() {
@@ -353,227 +294,7 @@ export class MessageTransportClient {
   }
 }
 
-/**
- * Cloudflare Workers + Durable Objects Message Relay client (compatible with GhostNotify worker).
- */
-export class CloudflareRelayClient {
-  constructor({ onMessage, onStatusChange }) {
-    this.onMessage = onMessage;
-    this.onStatusChange = onStatusChange;
-    this.ws = null;
-    this.reconnectTimer = null;
-    this.pingTimer = null;
-    this.reconnectAttempts = 0;
-    this.lastSeq = 0;
-    this.config = null;
-    this.status = {
-      status: 'disconnected', // disconnected | connecting | connected | error
-      error: '',
-      lastSeq: 0,
-    };
-  }
-
-  emitStatus() {
-    this.onStatusChange?.({ ...this.status, lastSeq: this.lastSeq });
-  }
-
-  buildWsUrl(cfg) {
-    const raw = String(cfg?.worker_url || '').trim();
-    if (!raw) return null;
-
-    let wsUrl = raw.replace(/^http:\/\//i, 'ws://').replace(/^https:\/\//i, 'wss://');
-    if (!wsUrl.startsWith('ws://') && !wsUrl.startsWith('wss://')) {
-      wsUrl = `wss://${wsUrl}`;
-    }
-    wsUrl = wsUrl.replace(/\/+$/, '');
-    if (!wsUrl.includes('/ws')) {
-      wsUrl += '/ws';
-    }
-
-    const channel = encodeURIComponent((cfg.channel || 'stocks').trim());
-    const clientId = encodeURIComponent((cfg.client_id || 'ghostdisplay-desktop').trim());
-    const token = (cfg.subscribe_token || cfg.publish_token || '').trim();
-    const sep = wsUrl.includes('?') ? '&' : '?';
-    let finalUrl = `${wsUrl}${sep}channel=${channel}&clientId=${clientId}`;
-    if (token) {
-      finalUrl += `&token=${encodeURIComponent(token)}`;
-    }
-    return finalUrl;
-  }
-
-  connect(cfg) {
-    this.disconnect();
-    this.config = cfg ? { ...cfg } : null;
-
-    if (!this.config?.enabled) {
-      this.status = { status: 'disconnected', error: '', lastSeq: this.lastSeq };
-      this.emitStatus();
-      return;
-    }
-
-    const wsUrl = this.buildWsUrl(this.config);
-    if (!wsUrl) {
-      this.status = { status: 'error', error: '未配置 MQTT 服务地址', lastSeq: this.lastSeq };
-      this.emitStatus();
-      return;
-    }
-
-    this.status = { status: 'connecting', error: '', lastSeq: this.lastSeq };
-    this.emitStatus();
-
-    try {
-      const ws = new WebSocket(wsUrl);
-      this.ws = ws;
-
-      ws.onopen = () => {
-        if (this.ws !== ws) return;
-        this.reconnectAttempts = 0;
-        this.status = { status: 'connected', error: '', lastSeq: this.lastSeq };
-        this.emitStatus();
-
-        try {
-          ws.send(JSON.stringify({ event: 'message.sync', data: { lastSeq: this.lastSeq || 0 } }));
-        } catch {
-          // ignore
-        }
-        this.startHeartbeat();
-      };
-
-      ws.onmessage = (event) => {
-        const rawStr = String(event.data || '').trim();
-        if (!rawStr || rawStr === 'pong') return;
-        try {
-          const payload = JSON.parse(rawStr);
-          this.handlePayload(payload);
-        } catch {
-          // ignore malformed frames
-        }
-      };
-
-      ws.onerror = () => {
-        if (this.ws !== ws) return;
-        this.status = { status: 'error', error: 'MQTT WebSocket 连接异常', lastSeq: this.lastSeq };
-        this.emitStatus();
-      };
-
-      ws.onclose = () => {
-        if (this.ws === ws) {
-          this.ws = null;
-          this.stopHeartbeat();
-          if (this.status.status !== 'error') {
-            this.status = { status: 'disconnected', error: '', lastSeq: this.lastSeq };
-            this.emitStatus();
-          }
-          if (this.config?.enabled) {
-            this.scheduleReconnect();
-          }
-        }
-      };
-    } catch (err) {
-      this.status = { status: 'error', error: err?.message || '连接失败', lastSeq: this.lastSeq };
-      this.emitStatus();
-      this.scheduleReconnect();
-    }
-  }
-
-  handlePayload(payload) {
-    if (!payload || typeof payload !== 'object') return;
-
-    if (payload.event === 'message.created' && payload.data) {
-      const item = payload.data;
-      if (item.id && this.ws && this.ws.readyState === WebSocket.OPEN) {
-        try {
-          this.ws.send(JSON.stringify({ event: 'message.ack', data: { id: item.id } }));
-        } catch {
-          // ignore
-        }
-      }
-      if (typeof item.seq === 'number') {
-        this.lastSeq = Math.max(this.lastSeq, item.seq);
-      }
-      const msg = normalizeMessage({
-        id: item.id,
-        title: item.title || item.source || 'MQTT 消息',
-        content: item.content || item.message || '',
-        source: item.source || 'MQTT 服务',
-        type: item.type,
-        category: item.type,
-        priority: item.priority,
-        timestamp: item.createdAt || Date.now(),
-        read: false,
-        pinned: item.priority === 'high' || item.priority === 'critical',
-        metadata: { channel: item.channel, seq: item.seq },
-      });
-      this.onMessage?.(msg);
-      this.emitStatus();
-      return;
-    }
-
-    if (payload.event === 'message.synced' && payload.data) {
-      if (typeof payload.data.latestSeq === 'number') {
-        this.lastSeq = Math.max(this.lastSeq, payload.data.latestSeq);
-      }
-      this.emitStatus();
-      return;
-    }
-
-    if (payload.type === 'message' && payload.data) {
-      this.onMessage?.(normalizeMessage(payload.data));
-    }
-  }
-
-  startHeartbeat() {
-    this.stopHeartbeat();
-    this.pingTimer = window.setInterval(() => {
-      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-        try {
-          this.ws.send(JSON.stringify({ event: 'ping' }));
-        } catch {
-          // ignore
-        }
-      }
-    }, 25000);
-  }
-
-  stopHeartbeat() {
-    if (this.pingTimer) {
-      window.clearInterval(this.pingTimer);
-      this.pingTimer = null;
-    }
-  }
-
-  scheduleReconnect() {
-    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
-    const delay = Math.min(2500 * Math.pow(1.3, this.reconnectAttempts), 20000);
-    this.reconnectAttempts += 1;
-    this.reconnectTimer = window.setTimeout(() => {
-      if (this.config?.enabled) {
-        this.connect(this.config);
-      }
-    }, delay);
-  }
-
-  disconnect() {
-    this.stopHeartbeat();
-    if (this.reconnectTimer) {
-      clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
-    }
-    if (this.ws) {
-      const current = this.ws;
-      this.ws = null;
-      try {
-        current.close();
-      } catch {
-        // ignore
-      }
-    }
-    this.status = { status: 'disconnected', error: '', lastSeq: this.lastSeq };
-    this.emitStatus();
-  }
-
-  destroy() {
-    this.config = null;
-    this.disconnect();
-  }
+function messageList(data) {
+  const items = Array.isArray(data) ? data : Array.isArray(data?.messages) ? data.messages : [data];
+  return items.filter((item) => item && (item.title || item.content || item.message || item.text || item.image || item.images?.length));
 }

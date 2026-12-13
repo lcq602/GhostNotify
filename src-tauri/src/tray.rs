@@ -11,8 +11,10 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let settings_item = MenuItemBuilder::with_id("tray_settings", "打开设置面板").build(app)?;
     let show_item = MenuItemBuilder::with_id("tray_show", "显示 / 展开信息屏").build(app)?;
     let stealth_item = MenuItemBuilder::with_id("tray_stealth", "切换隐身模式").build(app)?;
-    let passthrough_item = MenuItemBuilder::with_id("tray_passthrough", "切换鼠标穿透").build(app)?;
-    let rss_sync_item = MenuItemBuilder::with_id("tray_rss_sync", "立即同步 RSS 订阅").build(app)?;
+    let passthrough_item =
+        MenuItemBuilder::with_id("tray_passthrough", "切换鼠标穿透").build(app)?;
+    let rss_sync_item =
+        MenuItemBuilder::with_id("tray_rss_sync", "立即同步 RSS 订阅").build(app)?;
     let clear_item = MenuItemBuilder::with_id("tray_clear", "全部标为已读").build(app)?;
     let clear_read_item = MenuItemBuilder::with_id("tray_clear_read", "清理已读消息").build(app)?;
     let reset_item = MenuItemBuilder::with_id("tray_reset", "重置停靠位置").build(app)?;
@@ -116,34 +118,16 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
 fn open_or_focus_settings(app: &AppHandle) {
     let app_handle = app.clone();
     tauri::async_runtime::spawn(async move {
-        if let Some(existing) = app_handle.get_webview_window("settings") {
-            let _ = existing.show();
-            let _ = existing.unminimize();
-            let _ = existing.set_focus();
-        } else {
-            let _ = tauri::WebviewWindowBuilder::new(
-                &app_handle,
-                "settings",
-                tauri::WebviewUrl::App("index.html?view=settings".into()),
-            )
-            .title("GhostDisplay - 设置")
-            .inner_size(880.0, 640.0)
-            .min_inner_size(720.0, 520.0)
-            .decorations(false)
-            .transparent(false)
-            .resizable(true)
-            .center()
-            .build();
-        }
+        let _ = crate::open_settings_window(app_handle).await;
     });
 }
 
 fn toggle_settings(app: &AppHandle) {
-    if let Some(existing) = app.get_webview_window("settings") {
-        if existing.is_visible().unwrap_or(false) {
-            let _ = existing.close();
-            return;
-        }
+    if let Some(existing) = app.get_webview_window("settings")
+        && existing.is_visible().unwrap_or(false)
+    {
+        let _ = existing.close();
+        return;
     }
     open_or_focus_settings(app);
 }

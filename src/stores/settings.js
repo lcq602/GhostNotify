@@ -1,5 +1,5 @@
 import { computed, reactive, watch } from 'vue';
-import { safeInvoke, safeListen } from '../services/tauriBridge';
+import { isTauriRuntime, safeInvoke, safeListen } from '../services/tauriBridge';
 import { soundPlayer } from '../composables/useSound';
 
 const STORAGE_KEY = 'ghostdisplay.settings.v1';
@@ -21,7 +21,7 @@ export const DEFAULT_OKX_TICKERS = [
 export const DEFAULT_SETTINGS = {
   settings_version: 6,
   theme: 'obsidian',
-  glass_opacity: 0.74,
+  glass_opacity: 0.9,
   glass_blur: 22,
   accent_color: '#74a9f5',
   font_family: 'Segoe UI Variable',
@@ -79,7 +79,9 @@ export const DEFAULT_SETTINGS = {
       subscribe_token: '',
     },
   ],
-  top_panel_mode: 'ticker',
+  top_panel_mode: 'today',
+  focus_until: 0,
+  compact_list: false,
   okx_tickers: DEFAULT_OKX_TICKERS.map((t) => ({ ...t })),
   okx_poll_interval_sec: 30,
   okx_change_basis: '24h',
@@ -96,6 +98,14 @@ export const settingsState = reactive({
   mqtt_sources: DEFAULT_SETTINGS.mqtt_sources.map((s) => ({ ...s })),
   okx_tickers: DEFAULT_OKX_TICKERS.map((t) => ({ ...t })),
 });
+
+export function isQuiet() {
+  return settingsState.focus_until > Date.now();
+}
+
+export function startFocus(minutes) {
+  settingsState.focus_until = minutes ? Date.now() + minutes * 60000 : 0;
+}
 
 export const configurableCategories = computed(() => {
   const list = Array.isArray(settingsState.message_categories) && settingsState.message_categories.length > 0
@@ -125,8 +135,6 @@ export function getCategoryLabel(categoryId) {
 
 let initialized = false;
 let saveTimer = null;
-let suppressExternalSync = false;
-let unlistenSettings = null;
 
 function hexToRgba(hex, alpha) {
   const clean = String(hex || '').replace('#', '');
@@ -145,8 +153,13 @@ function applyThemeToDom() {
   root.style.setProperty('--glass-opacity', String(settingsState.glass_opacity));
   root.style.setProperty('--glass-blur', `${settingsState.glass_blur}px`);
 
-  const accent = settingsState.accent_color || DEFAULT_SETTINGS.accent_color;
-  root.style.setProperty('--accent', accent);
+  const accent = settingsState.theme === 'frost' && settingsState.accent_color === DEFAULT_SETTINGS.accent_color
+    ? '#255fba' : settingsState.accent_color || DEFAULT_SETTINGS.accent_color;
+  root.style.setProperty('--accent', settingsState.theme === 'frost'
+    ? `color-mix(in srgb, ${accent} 70%, #101829)` : accent);
+  const rgb = [1, 3, 5].map(i => parseInt(accent.slice(i, i + 2), 16));
+  const light = rgb[0] * .299 + rgb[1] * .587 + rgb[2] * .114;
+  root.style.setProperty('--on-accent', settingsState.theme === 'frost' || light < 145 ? '#fff' : '#0b1426');
   root.style.setProperty('--accent-soft', hexToRgba(accent, 0.14));
 
   const fontChoice = settingsState.font_family || DEFAULT_SETTINGS.font_family;
@@ -166,10 +179,6 @@ function mergeLoadedSettings(rawObj) {
     ...DEFAULT_SETTINGS.cloudflare,
     ...rawCf,
   };
-  // Migrate empty worker_url from earlier builds to GhostNotify's default Cloudflare relay
-  if (!String(nextCf.worker_url || '').trim()) {
-    Object.assign(nextCf, DEFAULT_SETTINGS.cloudflare);
-  }
   const rawCats = Array.isArray(rawObj.message_categories) && rawObj.message_categories.length > 0
     ? rawObj.message_categories.map((c) => ({ ...c }))
     : DEFAULT_MESSAGE_CATEGORIES.map((c) => ({ ...c }));
@@ -178,7 +187,7 @@ function mergeLoadedSettings(rawObj) {
     ? rawObj.mqtt_sources.map((s) => ({ ...DEFAULT_SETTINGS.cloudflare, ...s }))
     : [];
 
-  const rawOkxTickers = Array.isArray(rawObj.okx_tickers) && rawObj.okx_tickers.length > 0
+  const rawOkxTickers = Array.isArray(rawObj.okx_tickers)
     ? rawObj.okx_tickers
         .filter((t) => t && t.inst_id)
         .map((t) => ({
@@ -233,84 +242,138 @@ function mergeLoadedSettings(rawObj) {
   }
 }
 
-function persistLocal() {
+export const settingsSave = reactive({ state: 'idle', error: '' });
+const pending = new Set();
+let saving = null;
+let applying = false;
+const stops = [];
+
+function applyRemote(patch) {
+  applying = true;
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify({ ...settingsState }));
+    for (const [key, value] of Object.entries(patch)) {
+      if (Object.hasOwn(DEFAULT_SETTINGS, key) && !pending.has(key)) settingsState[key] = value;
+    }
+    applyThemeToDom();
+  } finally {
+    applying = false;
+  }
+}
+
+function scheduleSave(key) {
+  if (applying) return;
+  pending.add(key);
+  settingsSave.state = 'pending';
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => void flushSettings(), 180);
+}
+
+// Queue writes. Changes made during an IPC round trip go into the next patch.
+async function savePending() {
+  while (pending.size) {
+    clearTimeout(saveTimer);
+    const keys = [...pending];
+    pending.clear();
+    settingsSave.state = 'saving';
+    settingsSave.error = '';
+    try {
+      const patch = Object.fromEntries(keys.map(key => [key, settingsState[key]]));
+      if (isTauriRuntime()) {
+        await safeInvoke('save_settings', { patch: JSON.parse(JSON.stringify(patch)) });
+      } else {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(settingsState));
+      }
+      settingsSave.state = 'saved';
+    } catch (err) {
+      keys.forEach(key => pending.add(key));
+      settingsSave.state = 'error';
+      settingsSave.error = String(err?.message || err || '保存失败');
+      return false;
+    }
+  }
+  return true;
+}
+
+export function flushSettings() {
+  if (!saving) saving = savePending().finally(() => { saving = null; });
+  return saving;
+}
+
+function receivePreviewSettings(event) {
+  if (event.key !== STORAGE_KEY || !event.newValue) return;
+  try {
+    applyRemote(JSON.parse(event.newValue));
   } catch {
-    // ignore storage quota errors
+    // Ignore malformed browser preview data.
   }
 }
 
 export async function initSettingsStore() {
   if (initialized) return;
   initialized = true;
-
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (raw) {
-      mergeLoadedSettings(JSON.parse(raw));
+  if (isTauriRuntime()) {
+    try {
+      mergeLoadedSettings(await safeInvoke('load_settings'));
+      // Legacy versions duplicated the entire settings file (including tokens) in WebView storage.
+      try { localStorage.removeItem(STORAGE_KEY); } catch { /* Storage may be disabled. */ }
+    } catch (err) {
+      settingsSave.state = 'error';
+      settingsSave.error = String(err?.message || err);
     }
-  } catch {
-    // ignore parse error
+    stops.push(await safeListen('ghost://settings-updated', ({ payload }) => {
+      if (payload) applyRemote(payload);
+    }, true));
+  } else {
+    try {
+      mergeLoadedSettings(JSON.parse(localStorage.getItem(STORAGE_KEY)));
+    } catch { /* Use defaults if the preview cache is unavailable. */ }
+    settingsState.click_through = false;
+    window.addEventListener('storage', receivePreviewSettings);
   }
-
-  try {
-    const backendSettings = await safeInvoke('load_settings', {}, null);
-    if (backendSettings && typeof backendSettings === 'object') {
-      mergeLoadedSettings(backendSettings);
-    }
-  } catch {
-    // fallback to localStorage
-  }
-
-  settingsState.click_through = false;
   applyThemeToDom();
+  for (const key of Object.keys(DEFAULT_SETTINGS)) {
+    stops.push(watch(() => settingsState[key], () => scheduleSave(key), { deep: true, flush: 'sync' }));
+  }
+  stops.push(watch(() => [
+    settingsState.theme, settingsState.glass_opacity, settingsState.glass_blur, settingsState.accent_color,
+    settingsState.font_family, settingsState.font_size, settingsState.sound_enabled,
+  ], applyThemeToDom));
+  window.addEventListener('pagehide', flushSettings);
+}
 
-  watch(
-    () => JSON.parse(JSON.stringify(settingsState)),
-    (next) => {
-      applyThemeToDom();
-      persistLocal();
-      if (suppressExternalSync) return;
-      if (saveTimer) clearTimeout(saveTimer);
-      saveTimer = setTimeout(() => {
-        safeInvoke('save_settings', { settings: next }, null).catch(() => {});
-      }, 180);
-    },
-  );
-
-  unlistenSettings = await safeListen('ghost://settings-updated', ({ payload }) => {
-    if (!payload) return;
-    suppressExternalSync = true;
-    mergeLoadedSettings(payload);
-    applyThemeToDom();
-    persistLocal();
-    setTimeout(() => {
-      suppressExternalSync = false;
-    }, 50);
-  });
+export function destroySettingsStore() {
+  clearTimeout(saveTimer);
+  if (pending.size) void flushSettings();
+  window.removeEventListener('storage', receivePreviewSettings);
+  window.removeEventListener('pagehide', flushSettings);
+  while (stops.length) stops.pop()();
+  initialized = false;
 }
 
 export async function updateSetting(key, value) {
+  if (key === 'launch_on_startup') {
+    try {
+      settingsState.launch_on_startup = Boolean(await safeInvoke('set_launch_on_startup', { enabled: Boolean(value) }, Boolean(value)));
+      return true;
+    } catch (err) {
+      settingsSave.state = 'error';
+      settingsSave.error = String(err?.message || err);
+      return false;
+    }
+  }
   settingsState[key] = value;
 
   if (key === 'always_on_top') {
     await safeInvoke('set_always_on_top', { onTop: Boolean(value) }, null).catch(() => {});
   } else if (key === 'skip_taskbar') {
     await safeInvoke('set_skip_taskbar', { skip: Boolean(value) }, null).catch(() => {});
-  } else if (key === 'launch_on_startup') {
-    try {
-      const actual = await safeInvoke('set_launch_on_startup', { enabled: Boolean(value) }, Boolean(value));
-      settingsState.launch_on_startup = Boolean(actual);
-    } catch {
-      settingsState.launch_on_startup = false;
-    }
   }
 }
 
 export function resetSettings() {
   Object.assign(settingsState, {
     ...DEFAULT_SETTINGS,
+    rss_feeds: [],
     cloudflare: { ...DEFAULT_SETTINGS.cloudflare },
     message_categories: DEFAULT_MESSAGE_CATEGORIES.map((c) => ({ ...c })),
     mqtt_sources: DEFAULT_SETTINGS.mqtt_sources.map((s) => ({ ...s })),

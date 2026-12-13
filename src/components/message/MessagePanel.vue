@@ -1,9 +1,12 @@
 <script setup>
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
+import { AlarmClock, ChevronDown, ListFilter, Plus, RefreshCw, Search, CheckCheck, Trash2, FlaskConical } from '@lucide/vue';
+import { scheduledCount, scheduleReminder } from '../../stores/messages';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { useMessages } from '../../composables/useMessages';
 import { useSettings } from '../../composables/useSettings';
 import { isTauriRuntime } from '../../services/tauriBridge';
+import { validImage, webLink } from '../../utils/messageData';
 import { parseMessageContent } from '../../utils/messageFormat';
 import IconSvg from '../common/IconSvg.vue';
 import MessageItem from './MessageItem.vue';
@@ -14,6 +17,8 @@ const {
   messagesState,
   categories,
   filteredMessages,
+  matchingMessages,
+  undoRemove,
   selectedMessage,
   unreadCount,
   addMessage,
@@ -30,11 +35,39 @@ const {
   fetchCloudflareHistory,
 } = useMessages();
 
+const inboxTabs = [
+  { id: 'all', label: '全部', title: '全部消息' },
+  { id: 'unread', label: '未读', title: '只看未读' },
+  { id: 'stars', label: '置顶', title: '只看置顶' },
+  { id: 'later', label: '稍后', title: '稍后提醒' },
+];
+const activeTab = computed(() => messagesState.scheduledOnly ? 'later'
+  : messagesState.pinnedOnly ? 'stars' : messagesState.unreadOnly ? 'unread' : 'all');
+const dueMessage = computed(() => messagesState.dueId && messagesState.items.find(m => m.id === messagesState.dueId && !m.read));
+const currentSource = computed(() => categories.value.find(t => t.id === messagesState.activeCategory) || categories.value[0]);
+const delays = [
+  { minutes: 5, label: '5 分钟后' }, { minutes: 15, label: '15 分钟后' },
+  { minutes: 60, label: '1 小时后' }, { minutes: 180, label: '3 小时后' },
+  { minutes: 1440, label: '明天此时' },
+];
+
+function selectTab(id) {
+  messagesState.unreadOnly = id === 'unread';
+  messagesState.pinnedOnly = id === 'stars';
+  messagesState.scheduledOnly = id === 'later';
+}
+
+function changeReminder(id, minutes) {
+  scheduleReminder(id, Number(minutes));
+  selectTab(minutes ? 'later' : 'all');
+}
+
 const hasEnabledRss = computed(() =>
   (settings.rss_feeds || []).some((f) => f.enabled && f.url),
 );
 
-async function openExternalLink(url) {
+async function openExternalLink(candidate) {
+  const url = webLink(candidate);
   if (!url) return;
   if (isTauriRuntime()) {
     await openUrl(url).catch(() => {});
@@ -140,18 +173,63 @@ function onGlobalPointerDown() {
   if (pillMenu.open) closePillMenu();
 }
 
+const searchInput = ref(null);
+const titleInput = ref(null);
+const now = ref(Date.now());
+let clockTimer;
+const hasFilters = computed(() =>
+  messagesState.scheduledOnly || messagesState.pinnedOnly || messagesState.unreadOnly || messagesState.activeCategory !== 'all' || Boolean(messagesState.searchQuery),
+);
+
+function resetFilters() {
+  messagesState.activeCategory = 'all';
+  selectTab('all');
+  messagesState.searchQuery = '';
+}
+
+function toggleSearch(open = !showSearch.value) {
+  showSearch.value = open;
+  if (open) {
+    messagesState.selectedId = null;
+    showComposer.value = false;
+    nextTick(() => searchInput.value?.focus());
+  } else messagesState.searchQuery = '';
+}
+
+function toggleComposer() {
+  showComposer.value = !showComposer.value;
+  if (showComposer.value) {
+    messagesState.selectedId = null;
+    toggleSearch(false);
+    nextTick(() => titleInput.value?.focus());
+  }
+}
+
 function onGlobalKeyDown(e) {
-  if (e.key === 'Escape' && pillMenu.open) {
-    closePillMenu();
+  if (e.isComposing || e.defaultPrevented) return;
+  if (e.key === 'Escape') {
+    if (lightboxImage.value) lightboxImage.value = null;
+    else if (pillMenu.open) closePillMenu();
+    else if (showComposer.value) showComposer.value = false;
+    else if (selectedMessage.value) messagesState.selectedId = null;
+    else if (showSearch.value) toggleSearch(false);
+  } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'n') {
+    e.preventDefault();
+    if (!showComposer.value) toggleComposer();
+  } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
+    e.preventDefault();
+    toggleSearch(true);
   }
 }
 
 onMounted(() => {
+  clockTimer = setInterval(() => { now.value = Date.now(); }, 30000);
   window.addEventListener('pointerdown', onGlobalPointerDown);
   window.addEventListener('keydown', onGlobalKeyDown);
 });
 
 onBeforeUnmount(() => {
+  clearInterval(clockTimer);
   window.removeEventListener('pointerdown', onGlobalPointerDown);
   window.removeEventListener('keydown', onGlobalKeyDown);
   if (copyResetTimer) window.clearTimeout(copyResetTimer);
@@ -161,7 +239,8 @@ const draft = reactive({
   title: '',
   content: '',
   imageUrl: '',
-  source: '自定义桌面备忘',
+  source: '个人提醒',
+  delay: 0,
   category: 'custom',
   priority: 'normal',
 });
@@ -175,6 +254,7 @@ const priorityLabels = {
 
 const transportBadge = computed(() => {
   const cfStatus = messagesState.cloudflareStatus?.status;
+  if (messagesState.saveError) return { text: '保存失败', cls: 'warn' };
   if (cfStatus === 'connected') return { text: 'MQTT 在线', cls: 'online' };
   if (cfStatus === 'connecting') return { text: 'MQTT 连接中', cls: 'local' };
   if (cfStatus === 'error') return { text: 'MQTT 异常', cls: 'warn' };
@@ -183,10 +263,15 @@ const transportBadge = computed(() => {
   if (wsState === 'connected') return { text: 'WS 在线', cls: 'online' };
   if (httpState === 'active') return { text: 'HTTP 轮询', cls: 'online' };
   if (wsState === 'error' || httpState === 'error') return { text: '通道异常', cls: 'warn' };
-  return { text: '本地层', cls: 'local' };
+  return { text: '本地', cls: 'local' };
 });
 
 function handleSelect(msg) {
+  showComposer.value = false;
+  if (msg.id === messagesState.dueId) {
+    messagesState.dueId = null;
+    resetFilters();
+  }
   messagesState.selectedId = msg.id;
   if (!msg.read) {
     markAsRead(msg.id, true);
@@ -196,6 +281,8 @@ function handleSelect(msg) {
 function handleCreateCustom() {
   if (!draft.title.trim() && !draft.content.trim() && !draft.imageUrl.trim()) return;
   const imgUrl = draft.imageUrl.trim();
+  if (imgUrl && !validImage(imgUrl)) return;
+  resetFilters();
   addMessage({
     title: draft.title.trim() || '图文桌面提醒',
     content: draft.content.trim(),
@@ -204,7 +291,10 @@ function handleCreateCustom() {
     category: draft.category,
     priority: draft.priority,
     pinned: draft.priority === 'critical',
-  });
+  }, draft.delay);
+  if (draft.delay) selectTab('later');
+  draft.delay = 0;
+  draft.priority = 'normal';
   draft.title = '';
   draft.content = '';
   draft.imageUrl = '';
@@ -227,69 +317,31 @@ function formatFullTime(ts) {
 </script>
 
 <template>
-  <div class="message-panel">
-    <!-- Top toolbar -->
-    <div class="panel-header">
+  <div class="message-panel" :class="{ composing: showComposer, reading: selectedMessage }">
+    <div v-if="!selectedMessage && !showComposer" class="panel-header">
       <div class="header-left">
-        <span class="section-label">信息流</span>
-        <span v-if="unreadCount > 0" class="unread-badge tabular-nums">{{ unreadCount }} 未读</span>
-        <span class="transport-chip" :class="transportBadge.cls">{{ transportBadge.text }}</span>
+        <span class="section-label">收件箱</span>
+        <span v-if="unreadCount" class="unread-badge tabular-nums">{{ unreadCount }} 未读</span>
       </div>
-
       <div class="header-actions">
-        <button
-          v-if="hasEnabledRss"
-          type="button"
-          class="mini-btn"
-          :class="{ active: messagesState.rssStatus.state === 'syncing' }"
-          title="同步 RSS 订阅"
-          @click="syncRssFeeds"
-        >
-          {{ messagesState.rssStatus.state === 'syncing' ? '同步中' : 'RSS' }}
-        </button>
-        <button
-          type="button"
-          class="mini-btn"
-          :class="{ active: messagesState.unreadOnly }"
-          title="只看未读"
-          @click="messagesState.unreadOnly = !messagesState.unreadOnly"
-        >
-          未读
-        </button>
-        <button
-          type="button"
-          class="mini-btn"
-          title="发送一条本地模拟消息测试抽屉与提醒"
-          @click="triggerSimulatedMessage"
-        >
-          模拟
-        </button>
-        <button
-          type="button"
-          class="mini-btn icon-only"
-          :class="{ active: showSearch || Boolean(messagesState.searchQuery) }"
-          title="搜索消息"
-          @click="showSearch = !showSearch; if (!showSearch) messagesState.searchQuery = '';"
-        >
-          <IconSvg name="search" :size="11" />
-        </button>
-        <button
-          type="button"
-          class="mini-btn icon-only"
-          :class="{ active: showComposer }"
-          title="新建本地消息"
-          @click="showComposer = !showComposer"
-        >
-          <IconSvg name="plus" :size="11" />
+        <button v-if="hasEnabledRss" type="button" class="mini-btn icon-only"
+          :title="messagesState.rssStatus.error || '同步 RSS 订阅'" :disabled="messagesState.rssStatus.state === 'syncing'"
+          @click="syncRssFeeds"><RefreshCw :size="15" /></button>
+        <button type="button" class="mini-btn icon-only" :class="{ active: showSearch }"
+          title="搜索消息 (Ctrl+F)" aria-label="搜索消息" @click="toggleSearch()"><Search :size="16" /></button>
+        <button type="button" class="mini-btn create-btn" title="新建本地消息" @click="toggleComposer">
+          <Plus :size="15" />新建
         </button>
       </div>
     </div>
 
     <!-- Lightweight keyword search -->
     <transition name="fade-slide">
-      <div v-if="showSearch || messagesState.searchQuery" class="search-row">
+      <div v-if="!selectedMessage && (showSearch || messagesState.searchQuery)" class="search-row">
         <IconSvg name="search" :size="11" class="search-icon" />
         <input
+          ref="searchInput"
+          aria-label="搜索消息"
           v-model="messagesState.searchQuery"
           class="search-input"
           type="text"
@@ -308,23 +360,22 @@ function formatFullTime(ts) {
       </div>
     </transition>
 
-    <!-- Source filter pills -->
-    <div class="filter-strip">
-      <button
-        v-for="cat in categories"
-        :key="cat.id"
-        type="button"
-        class="filter-pill"
-        :class="{ active: messagesState.activeCategory === cat.id }"
-        title="左键筛选 · 右键快捷标为已读/同步"
-        @click="messagesState.activeCategory = cat.id"
-        @contextmenu.prevent="openPillMenu($event, cat)"
-      >
-        <span class="pill-label">{{ cat.label }}</span>
-        <span v-if="cat.unreadCount > 0" class="pill-badge tabular-nums">
-          {{ cat.unreadCount > 99 ? '99+' : cat.unreadCount }}
-        </span>
+    <div v-if="!selectedMessage && !showComposer" class="inbox-tabs">
+      <button v-for="tab in inboxTabs" :key="tab.id" :title="tab.title" type="button"
+              :aria-pressed="activeTab === tab.id" @click="selectTab(tab.id)">
+        {{ tab.label }}<span v-if="tab.id === 'later' && scheduledCount">{{ scheduledCount }}</span>
       </button>
+      <label class="source-choice" title="按来源筛选，右键打开来源菜单"
+             @contextmenu.prevent="openPillMenu($event, currentSource)">
+        <ListFilter :size="14" />
+        <span>{{ currentSource.id === 'all' ? '来源' : currentSource.label }}</span>
+        <ChevronDown :size="12" />
+        <select v-model="messagesState.activeCategory" aria-label="消息来源">
+          <option v-for="cat in categories" :key="cat.id" :value="cat.id">
+            {{ cat.id === 'all' ? '全部来源' : cat.label }}{{ cat.unreadCount ? ' (' + cat.unreadCount + ')' : '' }}
+          </option>
+        </select>
+      </label>
     </div>
 
     <!-- Right-click context menu for source pills -->
@@ -359,7 +410,9 @@ function formatFullTime(ts) {
     <!-- Quick inline message composer -->
     <transition name="fade-slide">
       <form v-if="showComposer" class="composer-box" @submit.prevent="handleCreateCustom">
+        <strong class="composer-label">新建提醒</strong>
         <input
+          ref="titleInput"
           v-model="draft.title"
           class="composer-input"
           type="text"
@@ -370,27 +423,40 @@ function formatFullTime(ts) {
           v-model="draft.content"
           class="composer-textarea"
           rows="2"
-          placeholder="输入内容（可选）..."
-          maxlength="300"
+          placeholder="输入内容（可选，支持 Markdown）"
+          maxlength="4000"
         />
         <input
           v-model="draft.imageUrl"
           class="composer-input"
           type="text"
           placeholder="图片链接 URL（可选，支持 http/https 或 base64）"
-          maxlength="500"
+          maxlength="2000000"
         />
+        <span v-if="draft.imageUrl.trim() && !validImage(draft.imageUrl.trim())" class="field-error" role="alert">请使用有效的图片网址或 Base64 图片</span>
+        <label class="reminder-row">
+          <AlarmClock :size="16" />提醒时间
+          <select v-model="draft.delay" class="reminder-select" aria-label="提醒时间">
+            <option :value="0">立即</option>
+            <option v-for="d in delays" :key="d.minutes" :value="d.minutes">{{ d.label }}</option>
+          </select>
+        </label>
         <div class="composer-row">
-          <select v-model="draft.priority" class="composer-select">
+          <select v-model="draft.priority" class="composer-select" aria-label="优先级">
             <option value="low">低优先级</option>
             <option value="normal">普通</option>
             <option value="high">重要</option>
             <option value="critical">严重</option>
           </select>
-          <button type="submit" class="composer-submit">发布</button>
+          <button type="button" class="footer-link" @click="toggleComposer">取消</button>
+          <button type="submit" class="composer-submit" :disabled="!(draft.title.trim() || draft.content.trim() || draft.imageUrl.trim()) || (!!draft.imageUrl.trim() && !validImage(draft.imageUrl.trim()))">{{ draft.delay ? '定时提醒' : '发布' }}</button>
         </div>
       </form>
     </transition>
+
+    <button v-if="dueMessage && !showComposer" class="due-banner" @click="handleSelect(dueMessage)">
+      <AlarmClock :size="15" /><span role="status">到时间了 · {{ dueMessage.title }}</span>查看
+    </button>
 
     <!-- Message list or detail view -->
     <div class="list-viewport ghost-scroll">
@@ -509,9 +575,24 @@ function formatFullTime(ts) {
             </button>
           </div>
 
+          <div class="reminder-row">
+            <AlarmClock :size="16" />
+            <template v-if="selectedMessage.snoozed_until">
+              {{ formatFullTime(selectedMessage.snoozed_until) }} 提醒
+              <button class="mini-btn" @click="changeReminder(selectedMessage.id, 0)">移回收件箱</button>
+            </template>
+            <template v-else>
+              稍后再提醒我
+              <select class="reminder-select" aria-label="稍后再提醒我" @change="changeReminder(selectedMessage.id, $event.target.value)">
+                <option value="" disabled selected>选择时间</option>
+                <option v-for="d in delays" :key="d.minutes" :value="d.minutes">{{ d.label }}</option>
+              </select>
+            </template>
+          </div>
+
           <div class="detail-actions">
             <button
-              v-if="selectedMessage.metadata?.link"
+              v-if="webLink(selectedMessage.metadata?.link)"
               type="button"
               class="detail-btn primary"
               @click="openExternalLink(selectedMessage.metadata.link)"
@@ -536,6 +617,7 @@ function formatFullTime(ts) {
             <button
               type="button"
               class="detail-btn"
+              v-if="!selectedMessage.snoozed_until"
               @click="markAsRead(selectedMessage.id, !selectedMessage.read)"
             >
               {{ selectedMessage.read ? '标为未读' : '标为已读' }}
@@ -556,25 +638,41 @@ function formatFullTime(ts) {
               v-for="item in filteredMessages"
               :key="item.id"
               :message="item"
+              :now="now"
               @select="handleSelect"
               @toggle-read="markAsRead"
               @toggle-pin="togglePinMessage"
+              @remind="changeReminder"
               @delete="deleteMessage"
             />
           </transition-group>
 
+          <button v-if="filteredMessages.length < matchingMessages.length" type="button" class="footer-link load-more" @click="messagesState.page++">
+            加载更多 · 还有 {{ matchingMessages.length - filteredMessages.length }} 条
+          </button>
           <div v-if="filteredMessages.length === 0" class="empty-state">
-            <p class="empty-title">桌面此刻很安静</p>
-            <p class="empty-sub">暂无匹配消息，可点击右上角「模拟」或「+」添加</p>
+            <p class="empty-title">{{ hasFilters ? messagesState.scheduledOnly ? '没有待提醒的消息' : '没有匹配的消息' : '暂无消息' }}</p>
+            <button v-if="hasFilters" type="button" class="mini-btn" @click="resetFilters">清除筛选</button>
+            <button v-else type="button" class="mini-btn" @click="toggleComposer">新建提醒</button>
           </div>
         </div>
       </transition>
     </div>
 
     <!-- Subtle footer controls -->
-    <div v-if="messagesState.items.length > 0 && !selectedMessage" class="panel-footer">
-      <button type="button" class="footer-link" @click="markAllRead">全部已读</button>
-      <button type="button" class="footer-link" @click="clearReadMessages">清理已读</button>
+    <div v-if="!selectedMessage && !showComposer" class="panel-footer">
+      <template v-if="messagesState.removed.length">
+        <span role="status">已移除 {{ messagesState.removed.length }} 条消息</span>
+        <button type="button" class="mini-btn active" @click="undoRemove">撤销</button>
+      </template>
+      <template v-else>
+        <span class="transport-chip" :class="transportBadge.cls" :title="messagesState.saveError || messagesState.cloudflareStatus.error || messagesState.transportStatus.wsError || messagesState.transportStatus.httpError || transportBadge.text">
+          {{ transportBadge.text }} · {{ matchingMessages.length }} 条
+        </span>
+        <button type="button" class="footer-link" title="发送一条模拟消息" @click="triggerSimulatedMessage"><FlaskConical :size="14" /></button>
+        <button type="button" class="footer-link" :disabled="!unreadCount" @click="markAllRead"><CheckCheck :size="14" />全部已读</button>
+        <button type="button" class="footer-link" title="保留已置顶的消息" :disabled="!messagesState.items.some(m => m.read && !m.snoozed_until && !m.pinned)" @click="clearReadMessages"><Trash2 :size="13" />清理已读</button>
+      </template>
     </div>
 
     <!-- Image Lightbox -->
@@ -615,6 +713,7 @@ function formatFullTime(ts) {
 }
 
 .header-left {
+  overflow: hidden;
   display: flex;
   align-items: center;
   gap: 6px;
@@ -622,10 +721,9 @@ function formatFullTime(ts) {
 }
 
 .section-label {
-  font-size: 11.5px;
-  font-weight: 600;
-  letter-spacing: 0.03em;
-  color: var(--text-secondary);
+  font-size: 17px;
+  font-weight: 650;
+  color: var(--text-primary);
 }
 
 .unread-badge {
@@ -638,6 +736,8 @@ function formatFullTime(ts) {
 }
 
 .transport-chip {
+  overflow: hidden;
+  text-overflow: ellipsis;
   font-size: 10px;
   padding: 1px 6px;
   border-radius: var(--radius-pill);
@@ -665,7 +765,7 @@ function formatFullTime(ts) {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  height: 22px;
+  height: 29px;
   border: none;
   border-radius: 7px;
   padding: 0 8px;
@@ -679,7 +779,7 @@ function formatFullTime(ts) {
 }
 
 .mini-btn.icon-only {
-  width: 22px;
+  width: 29px;
   padding: 0;
 }
 
@@ -689,72 +789,61 @@ function formatFullTime(ts) {
   color: var(--accent);
 }
 
-.filter-strip {
+.due-banner {
+  border: 1px solid var(--accent-soft); border-radius: 10px; padding: 9px;
+  display: flex; gap: 7px; align-items: center; background: var(--accent-soft);
+  color: var(--accent); font-size: 12px; cursor: pointer;
+}
+.due-banner span { flex:1; text-align:left; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.inbox-tabs {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.inbox-tabs button, .source-choice {
+  background: transparent;
+  border: 0;
+  position: relative;
   display: flex;
   align-items: center;
   gap: 4px;
-  overflow-x: auto;
-  scrollbar-width: none;
-  padding-bottom: 1px;
-}
-
-.filter-strip::-webkit-scrollbar {
-  display: none;
-}
-
-.filter-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  border: none;
-  border-radius: var(--radius-pill);
-  padding: 3px 9px;
-  font-size: 10.5px;
-  white-space: nowrap;
-  background: transparent;
-  color: var(--text-muted);
+  color: var(--text-secondary);
   cursor: pointer;
-  transition: background-color 150ms ease, color 150ms ease;
+  font-size: 12px;
+  white-space: nowrap;
+  padding: 4px 0 9px;
 }
-
-.filter-pill:hover {
-  color: var(--text-primary);
-  background: rgba(255, 255, 255, 0.05);
+.inbox-tabs button[aria-pressed="true"] { color: var(--accent); font-weight: 600; }
+.inbox-tabs button[aria-pressed="true"]::after {
+  content: ""; position: absolute; inset: auto 0 -1px; height: 2px; background: var(--accent);
+  box-shadow: 0 0 9px var(--accent-soft); border-radius: 4px;
 }
-
-.filter-pill.active {
-  color: var(--text-primary);
-  background: rgba(var(--glass-elevated-rgb), 0.72);
-  box-shadow: inset 0 0 0 1px var(--border-hairline);
+.inbox-tabs button:hover, .source-choice:hover { color: var(--text-primary); }
+.source-choice { margin-left: auto; min-width: 0; }
+.source-choice select { cursor: pointer; position:absolute; inset: 0; opacity: 0; width: 100%; }
+.source-choice:focus-within { outline: 1px solid var(--accent); }
+.source-choice span { overflow: hidden; text-overflow: ellipsis; }
+.source-choice svg { flex-shrink: 0; }
+.source-choice option, .composer-select option, .reminder-select option { color: var(--text-primary); background: rgb(var(--glass-surface-rgb)); }
+.reminder-row { display: flex; align-items: center; gap: 8px; padding: 10px; border-radius: 10px; background: var(--accent-soft); color: var(--accent); font-size: 12px; }
+.reminder-row select, .reminder-row button { margin-left: auto; }
+.reminder-select { color: var(--text-primary); background: rgb(var(--glass-elevated-rgb)); padding: 5px; border: 1px solid var(--border-subtle); border-radius: 8px; font-size: 12px; cursor: pointer; }
+.detail-view .detail-title { font-size: 18px; line-height: 1.5; overflow-wrap: anywhere; }
+.detail-view { user-select: text; }
+.mini-btn.create-btn { gap: 4px; color: var(--on-accent, #0b1426); background: var(--accent); font-weight: 600; padding: 0 11px; }
+.mini-btn.create-btn:hover { filter: brightness(1.12); }
+@media (max-width: 395px) {
+  .inbox-tabs { gap: 14px; }
 }
-
-.pill-badge {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-width: 15px;
-  height: 15px;
-  padding: 0 4px;
-  border-radius: var(--radius-pill);
-  font-size: 9.5px;
-  font-weight: 600;
-  line-height: 1;
-  color: var(--accent);
-  background: var(--accent-soft);
-}
-
-.filter-pill.active .pill-badge {
-  background: var(--accent);
-  color: #0b111d;
-}
-
 .pill-context-menu {
   position: fixed;
   z-index: 80;
   min-width: 138px;
   padding: 5px;
   border-radius: 10px;
-  background: rgba(18, 22, 31, 0.96);
+  background: rgba(var(--glass-elevated-rgb), 0.98);
   border: 1px solid var(--border-highlight);
   box-shadow: 0 12px 28px rgba(0, 0, 0, 0.5);
   backdrop-filter: blur(16px);
@@ -854,6 +943,7 @@ function formatFullTime(ts) {
   color: var(--text-primary);
 }
 
+.composer-label { font-size: 16px; margin: 5px; color: var(--text-secondary); }
 .composer-input,
 .composer-textarea,
 .composer-select {
@@ -862,7 +952,7 @@ function formatFullTime(ts) {
   border-radius: 8px;
   background: rgba(var(--glass-rgb), 0.55);
   padding: 6px 8px;
-  font-size: 11.5px;
+  font-size: 13px;
   color: var(--text-primary);
   outline: none;
   resize: none;
@@ -886,13 +976,14 @@ function formatFullTime(ts) {
 }
 
 .composer-submit {
+  min-height: 32px;
   border: none;
   border-radius: 8px;
   padding: 5px 12px;
   font-size: 11px;
   font-weight: 600;
   background: var(--accent);
-  color: #0b111d;
+  color: var(--on-accent, #0b1426);
   cursor: pointer;
 }
 
@@ -1171,13 +1262,14 @@ function formatFullTime(ts) {
 }
 
 .detail-actions {
+  flex-wrap: wrap;
   display: flex;
   align-items: center;
   gap: 6px;
 }
 
 .detail-btn {
-  flex: 1;
+  flex: 1 0 auto;
   border: 1px solid var(--border-hairline);
   border-radius: 9px;
   padding: 6px 8px;
@@ -1203,15 +1295,37 @@ function formatFullTime(ts) {
   color: var(--status-danger);
 }
 
+.panel-header, .panel-footer { white-space: nowrap; flex-shrink: 0; }
+.panel-footer > span { margin-right: auto; font-size: 11px; color: var(--text-secondary); }
+.field-error { color: var(--status-danger); font-size: 11px; }
+.load-more { color: var(--accent); margin: 4px auto; }
+.search-row:focus-within { border-color: var(--accent); }
+.composer-box { gap: 12px; min-height: 0; overflow-y: auto; }
+.composer-box > * { flex-shrink: 0; }
+.composing .list-viewport { display: none; }
+.composing .composer-box { flex: 1; }
+.composing .composer-textarea { flex: 1 0 48px; }
+.composing .composer-row { flex-shrink: 0; }
+.composing .header-actions > button:not(.icon-only) { display: none; }
+button:disabled { opacity: .45; cursor: default; }
+@media (max-width: 395px) {
+  .message-panel { padding-inline: 10px; }
+  .transport-chip { max-width: 91px; }
+  .panel-footer { gap: 2px; }
+}
 .panel-footer {
+  border-top: 1px solid var(--border-subtle);
   display: flex;
   align-items: center;
   justify-content: flex-end;
   gap: 8px;
-  padding: 2px 0 4px;
+  padding: 8px 0 0;
 }
 
 .footer-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   border: none;
   background: transparent;
   padding: 4px 6px;

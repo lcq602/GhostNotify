@@ -1,4 +1,4 @@
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HotkeyConfig {
     pub enabled: bool,
     pub toggle_drawer: String,
@@ -69,7 +69,7 @@ pub fn parse_hotkey(spec: &str) -> Option<(u32, u32)> {
 
 #[cfg(target_os = "windows")]
 mod platform {
-    use super::{parse_hotkey, HotkeyConfig};
+    use super::{HotkeyConfig, parse_hotkey};
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::{Arc, Mutex};
@@ -83,28 +83,33 @@ mod platform {
     const ID_TOGGLE_PASSTHROUGH: i32 = 2;
 
     #[repr(C)]
-    struct POINT {
+    struct Point {
         x: i32,
         y: i32,
     }
 
     #[repr(C)]
-    struct MSG {
+    struct Msg {
         hwnd: *mut c_void,
         message: u32,
         w_param: usize,
         l_param: isize,
         time: u32,
-        pt: POINT,
+        pt: Point,
     }
 
     #[link(name = "user32")]
     unsafe extern "system" {
         fn RegisterHotKey(h_wnd: *mut c_void, id: i32, fs_modifiers: u32, vk: u32) -> i32;
         fn UnregisterHotKey(h_wnd: *mut c_void, id: i32) -> i32;
-        fn GetMessageW(lp_msg: *mut MSG, h_wnd: *mut c_void, w_msg_filter_min: u32, w_msg_filter_max: u32) -> i32;
+        fn GetMessageW(
+            lp_msg: *mut Msg,
+            h_wnd: *mut c_void,
+            w_msg_filter_min: u32,
+            w_msg_filter_max: u32,
+        ) -> i32;
         fn PeekMessageW(
-            lp_msg: *mut MSG,
+            lp_msg: *mut Msg,
             h_wnd: *mut c_void,
             w_msg_filter_min: u32,
             w_msg_filter_max: u32,
@@ -164,7 +169,7 @@ mod platform {
                 .name("ghost-global-hotkeys".to_string())
                 .spawn(move || {
                     let tid = unsafe { GetCurrentThreadId() };
-                    let mut msg: MSG = unsafe { std::mem::zeroed() };
+                    let mut msg: Msg = unsafe { std::mem::zeroed() };
                     // Ensure thread message queue exists before publishing thread_id
                     unsafe { PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, 0) };
                     tid_clone.store(tid, Ordering::Release);
@@ -213,6 +218,9 @@ mod platform {
 
         pub fn update(&self, next: HotkeyConfig) {
             if let Ok(mut guard) = self.config.lock() {
+                if *guard == next {
+                    return;
+                }
                 *guard = next;
             }
             let tid = self.thread_id.load(Ordering::Acquire);

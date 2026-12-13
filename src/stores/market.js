@@ -10,9 +10,9 @@ export const marketState = reactive({
 });
 
 let pollTimer = null;
-let inFlight = false;
+let request = null;
 
-async function fetchInBrowserFallback(symbols) {
+async function fetchInBrowserFallback(symbols, signal) {
   const active = symbols.filter((s) => s && s.enabled && s.inst_id);
   const now = Date.now();
   const quotes = await Promise.all(
@@ -22,6 +22,7 @@ async function fetchInBrowserFallback(symbols) {
       try {
         const res = await fetch(
           `https://www.okx.com/api/v5/market/ticker?instId=${encodeURIComponent(instId)}`,
+          { signal: AbortSignal.any([signal, AbortSignal.timeout(12000)]) },
         );
         const json = await res.json();
         const d = json?.data?.[0];
@@ -83,7 +84,7 @@ async function fetchInBrowserFallback(symbols) {
 }
 
 export async function refreshMarketTickers(customSymbols = null) {
-  if (inFlight) return marketState;
+  if (request) return marketState;
   const sourceList = Array.isArray(customSymbols)
     ? customSymbols
     : settingsState.okx_tickers || [];
@@ -103,12 +104,14 @@ export async function refreshMarketTickers(customSymbols = null) {
     return marketState;
   }
 
-  inFlight = true;
+  const controller = new AbortController();
+  request = controller;
   marketState.loading = true;
   try {
     const snapshot = isTauriRuntime()
       ? await safeInvoke('fetch_okx_tickers', { symbols: active }, null)
-      : await fetchInBrowserFallback(active);
+      : await fetchInBrowserFallback(active, controller.signal);
+    if (controller.signal.aborted) return marketState;
 
     if (snapshot && Array.isArray(snapshot.quotes)) {
       marketState.quotes = snapshot.quotes;
@@ -116,10 +119,13 @@ export async function refreshMarketTickers(customSymbols = null) {
       marketState.error = snapshot.error || '';
     }
   } catch (err) {
+    if (controller.signal.aborted) return marketState;
     marketState.error = String(err?.message || err || 'OKX 行情获取失败');
   } finally {
-    marketState.loading = false;
-    inFlight = false;
+    if (request === controller) {
+      marketState.loading = false;
+      request = null;
+    }
   }
   return marketState;
 }
@@ -134,6 +140,9 @@ export function startMarketPolling(intervalSec = 30) {
 }
 
 export function stopMarketPolling() {
+  request?.abort();
+  request = null;
+  marketState.loading = false;
   if (pollTimer) {
     window.clearInterval(pollTimer);
     pollTimer = null;

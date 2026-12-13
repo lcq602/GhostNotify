@@ -1,10 +1,27 @@
-use std::fs;
-use std::path::PathBuf;
-use tauri::{AppHandle, Manager};
-
 use crate::models::{
-    default_message_categories, default_okx_tickers, GhostMessage, GhostSettings, WindowState,
+    GhostMessage, GhostSettings, WindowState, default_message_categories, default_okx_tickers,
 };
+use serde::Serialize;
+use std::fs;
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
+use tauri::{AppHandle, Manager};
+use tempfile::NamedTempFile;
+
+// Keep the previous file intact if serialization, flushing, or replacement fails.
+fn write_json(path: &Path, data: &(impl Serialize + ?Sized)) -> Result<(), String> {
+    let parent = path.parent().ok_or("缺少存储目录")?;
+    let mut tmp = NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+    {
+        let mut writer = BufWriter::new(tmp.as_file_mut());
+        serde_json::to_writer(&mut writer, data).map_err(|e| e.to_string())?;
+        writer.flush().map_err(|e| e.to_string())?;
+    }
+    tmp.as_file().sync_all().map_err(|e| e.to_string())?;
+    tmp.persist(path)
+        .map_err(|e| format!("保存 {} 失败: {e}", path.display()))?;
+    Ok(())
+}
 
 const SETTINGS_FILE: &str = "settings.json";
 const WINDOW_STATE_FILE: &str = "window_state.json";
@@ -71,13 +88,30 @@ pub fn migrate_settings_if_needed(settings: &mut GhostSettings) -> bool {
     changed
 }
 
+fn parse_settings(raw: &str) -> Option<GhostSettings> {
+    let mut data: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let map = data.as_object_mut()?;
+    // A pre-versioned file must not inherit today's schema version or sample source.
+    map.entry("settings_version").or_insert(0.into());
+    if !map.contains_key("mqtt_sources")
+        && map
+            .get("cloudflare")
+            .and_then(|cfg| cfg.get("worker_url"))
+            .and_then(|url| url.as_str())
+            .is_some_and(|url| !url.trim().is_empty())
+    {
+        map.insert("mqtt_sources".into(), serde_json::json!([]));
+    }
+    serde_json::from_value(data).ok()
+}
+
 pub fn load_settings(app: &AppHandle) -> GhostSettings {
     let Ok(dir) = data_dir(app) else {
         return GhostSettings::default();
     };
     let path = dir.join(SETTINGS_FILE);
     let mut settings = match fs::read_to_string(&path) {
-        Ok(raw) => serde_json::from_str::<GhostSettings>(&raw).unwrap_or_default(),
+        Ok(raw) => parse_settings(&raw).unwrap_or_default(),
         Err(_) => GhostSettings::default(),
     };
     if migrate_settings_if_needed(&mut settings) {
@@ -89,9 +123,7 @@ pub fn load_settings(app: &AppHandle) -> GhostSettings {
 pub fn save_settings(app: &AppHandle, settings: &GhostSettings) -> Result<(), String> {
     let dir = data_dir(app)?;
     let path = dir.join(SETTINGS_FILE);
-    let json = serde_json::to_string_pretty(settings)
-        .map_err(|e| format!("failed to serialize settings: {e}"))?;
-    fs::write(path, json).map_err(|e| format!("failed to write settings: {e}"))
+    write_json(&path, settings)
 }
 
 pub fn load_window_state(app: &AppHandle) -> Option<WindowState> {
@@ -104,9 +136,7 @@ pub fn load_window_state(app: &AppHandle) -> Option<WindowState> {
 pub fn save_window_state(app: &AppHandle, state: &WindowState) -> Result<(), String> {
     let dir = data_dir(app)?;
     let path = dir.join(WINDOW_STATE_FILE);
-    let json = serde_json::to_string_pretty(state)
-        .map_err(|e| format!("failed to serialize window state: {e}"))?;
-    fs::write(path, json).map_err(|e| format!("failed to write window state: {e}"))
+    write_json(&path, state)
 }
 
 pub fn load_messages(app: &AppHandle) -> Option<Vec<GhostMessage>> {
@@ -119,9 +149,7 @@ pub fn load_messages(app: &AppHandle) -> Option<Vec<GhostMessage>> {
 pub fn save_messages(app: &AppHandle, messages: &[GhostMessage]) -> Result<(), String> {
     let dir = data_dir(app)?;
     let path = dir.join(MESSAGES_FILE);
-    let json = serde_json::to_string_pretty(messages)
-        .map_err(|e| format!("failed to serialize messages: {e}"))?;
-    fs::write(path, json).map_err(|e| format!("failed to write messages: {e}"))
+    write_json(&path, messages)
 }
 
 pub fn load_seen_rss_keys(app: &AppHandle) -> Vec<String> {
@@ -138,15 +166,13 @@ pub fn load_seen_rss_keys(app: &AppHandle) -> Vec<String> {
 pub fn save_seen_rss_keys(app: &AppHandle, keys: &[String]) -> Result<(), String> {
     let dir = data_dir(app)?;
     let path = dir.join(RSS_SEEN_FILE);
-    let json = serde_json::to_string(keys)
-        .map_err(|e| format!("failed to serialize seen rss keys: {e}"))?;
-    fs::write(path, json).map_err(|e| format!("failed to write seen rss keys: {e}"))
+    write_json(&path, keys)
 }
 
 #[cfg(target_os = "windows")]
 pub fn get_launch_on_startup() -> Result<bool, String> {
-    use winreg::enums::HKEY_CURRENT_USER;
     use winreg::RegKey;
+    use winreg::enums::HKEY_CURRENT_USER;
 
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let run_key = hkcu
@@ -163,8 +189,8 @@ pub fn get_launch_on_startup() -> Result<bool, String> {
 
 #[cfg(target_os = "windows")]
 pub fn set_launch_on_startup(enabled: bool) -> Result<(), String> {
-    use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WRITE};
     use winreg::RegKey;
+    use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WRITE};
 
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let run_key = hkcu
@@ -198,8 +224,31 @@ pub fn set_launch_on_startup(_enabled: bool) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::migrate_settings_if_needed;
+    use super::{migrate_settings_if_needed, parse_settings, write_json};
     use crate::models::{CategoryConfig, GhostSettings};
+
+    #[test]
+    fn migrates_missing_version_and_legacy_relay() {
+        let raw = r#"{"cloudflare":{"worker_url":"https://relay.example","channel":"dev","enabled":true}}"#;
+        let mut settings = parse_settings(raw).unwrap();
+        assert!(migrate_settings_if_needed(&mut settings));
+        assert_eq!(settings.mqtt_sources[0].channel, "dev");
+        assert!(settings.mqtt_sources[0].enabled);
+        assert!(!migrate_settings_if_needed(&mut settings));
+        assert!(parse_settings(r#"{"theme":"slate"}"#).is_some());
+    }
+
+    #[test]
+    fn replaces_only_complete_json_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.json");
+        write_json(&path, &[1]).unwrap();
+        write_json(&path, &[2, 3]).unwrap();
+        let invalid = std::collections::HashMap::from([((1, 2), 3)]);
+        assert!(write_json(&path, &invalid).is_err());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "[2,3]");
+        assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+    }
 
     #[test]
     fn upgrades_legacy_settings_and_preserves_current_opt_out() {
@@ -207,9 +256,21 @@ mod tests {
             settings_version: 2,
             auto_collapse_on_leave: false,
             message_categories: vec![
-                CategoryConfig { id: "news".to_string(), label: "AI 新闻".to_string(), enabled: true },
-                CategoryConfig { id: "stock".to_string(), label: "股票".to_string(), enabled: true },
-                CategoryConfig { id: "custom".to_string(), label: "自定义".to_string(), enabled: true },
+                CategoryConfig {
+                    id: "news".to_string(),
+                    label: "AI 新闻".to_string(),
+                    enabled: true,
+                },
+                CategoryConfig {
+                    id: "stock".to_string(),
+                    label: "股票".to_string(),
+                    enabled: true,
+                },
+                CategoryConfig {
+                    id: "custom".to_string(),
+                    label: "自定义".to_string(),
+                    enabled: true,
+                },
             ],
             ..GhostSettings::default()
         };

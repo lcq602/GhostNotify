@@ -344,7 +344,7 @@ export function useDesktopWindow(options = {}) {
     });
     unlisteners.push(uHover, uWake, uCursorLeft, uToggleDrawer, uHotkeyToggle, uTray);
 
-    watch(
+    trackWatch(
       () => settingsState.dock_edge,
       (edge, prev) => {
         if (edge !== prev) {
@@ -353,18 +353,18 @@ export function useDesktopWindow(options = {}) {
       },
     );
 
-    watch(
+    trackWatch(
       () => [settingsState.click_through, settingsState.dock_edge, settingsState.alt_hover_override],
       () => syncHitRegion(),
     );
 
-    watch(
+    trackWatch(
       () => [settingsState.auto_hide, settingsState.auto_hide_delay_sec],
       () => scheduleAutoHideEvaluation(),
     );
 
     if (unreadCountRef) {
-      watch(unreadCountRef, (count) => {
+      trackWatch(unreadCountRef, (count) => {
         if (count > 0 && isStealth.value) {
           wakeFromStealth(settingsState.auto_expand_drawer);
         } else {
@@ -374,6 +374,10 @@ export function useDesktopWindow(options = {}) {
     }
 
     syncHitRegion();
+  }
+
+  function trackWatch(...args) {
+    unlisteners.push(watch(...args));
   }
 
   function destroyDesktopWindow() {

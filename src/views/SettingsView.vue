@@ -1,8 +1,11 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue';
-import IconSvg from '../components/common/IconSvg.vue';
+import { Check, PanelsTopLeft, SlidersHorizontal, Rss, Radio, ChartNoAxesCombined, Monitor, Bell, Code2 } from '@lucide/vue';
+import Daybreak from '../components/common/Daybreak.vue';
 import appLogo from '../assets/app-logo.png';
 import { getAppWindow, isTauriRuntime, safeEmit, safeInvoke, safeListen } from '../services/tauriBridge';
+import { flushSettings, destroySettingsStore, settingsSave, DEFAULT_SETTINGS } from '../stores/settings';
+import { webLink } from '../utils/messageData';
 import { useSettings } from '../composables/useSettings';
 import { useMessages } from '../composables/useMessages';
 import { useMarketTickers } from '../composables/useMarketTickers';
@@ -18,7 +21,7 @@ const {
 
 const { formatQuotePrice, formatSignedPct } = useMarketTickers();
 
-const activeTab = ref('market');
+const activeTab = ref('home');
 const activeCodeTab = ref('cf_python');
 const copySuccess = ref(false);
 const availableDisplays = ref([]);
@@ -27,14 +30,25 @@ const saveMessage = ref('更改会自动应用');
 let saveMessageTimer = null;
 
 const tabs = [
-  { id: 'market', label: '行情卡片 (OKX)', icon: 'chart' },
-  { id: 'cloudflare', label: 'MQTT 消息服务', icon: 'zap' },
-  { id: 'rss', label: 'RSS 订阅源', icon: 'rss' },
-  { id: 'layout', label: '屏幕停靠与外观', icon: 'monitor' },
-  { id: 'behavior', label: '显示与穿透规则', icon: 'bell' },
-  { id: 'code', label: '数据格式与指南', icon: 'send' },
-  { id: 'api', label: '系统与外部接入', icon: 'terminal' },
+  { id: 'home', label: '我的看板', icon: PanelsTopLeft },
+  { id: 'layout', label: '停靠与外观', icon: Monitor },
+  { id: 'behavior', label: '通知与快捷键', icon: Bell },
+  { id: 'market', label: '行情卡片', icon: ChartNoAxesCombined },
+  { id: 'cloudflare', label: 'MQTT 消息服务', icon: Radio },
+  { id: 'rss', label: 'RSS 订阅源', icon: Rss },
+  { id: 'api', label: '系统与外部接入', icon: SlidersHorizontal },
+  { id: 'code', label: '开发者指南', icon: Code2 },
 ];
+const modes = [
+  { id: 'today', name: '山景时钟' },
+  { id: 'system', name: '系统监控' },
+  { id: 'ticker', name: '实时行情' },
+  { id: 'inbox', name: '仅消息' },
+];
+const colors = {
+  '#74a9f5': '湖蓝', '#baa1fa': '丁香紫', '#ff99b8': '樱花粉',
+  '#ffa78a': '珊瑚橙', '#f7cf78': '暖金', '#68dcba': '薄荷绿',
+};
 
 const selectTab = (id) => {
   activeTab.value = id;
@@ -132,11 +146,10 @@ const syncMqttSources = (nextList) => {
     });
   } else {
     updateSetting('cloudflare', {
-      ...settings.cloudflare,
+      ...DEFAULT_SETTINGS.cloudflare,
       enabled: false,
     });
   }
-  markSaved();
 };
 
 const fillMessageRelayUrl = () => {
@@ -334,7 +347,6 @@ const handleAddRss = async () => {
     rssForm.url = '';
     rssForm.name = '';
     rssFeedback.value = { success: true, message: `已订阅「${feed.name}」，拉取 ${added} 条新内容` };
-    markSaved();
   } catch (err) {
     rssFeedback.value = { success: false, message: err?.message || '订阅拉取失败，请检查地址或网络' };
   } finally {
@@ -353,21 +365,20 @@ const handleSaveRssDirect = () => {
   if (feed) {
     rssForm.url = '';
     rssForm.name = '';
-    rssFeedback.value = { success: true, message: `已保存订阅源「${feed.name}」，将在周期同步时自动重试` };
-    markSaved();
+    rssFeedback.value = { success: true, message: `已添加「${feed.name}」，下次同步时会拉取内容` };
+  } else {
+    rssFeedback.value = { success: false, message: '请输入有效的 HTTP 或 HTTPS 订阅地址' };
   }
 };
 
 const toggleRssFeed = (id, enabled) => {
   const next = (settings.rss_feeds || []).map((f) => (f.id === id ? { ...f, enabled } : f));
   updateSetting('rss_feeds', next);
-  markSaved();
 };
 
 const removeRssFeed = (id) => {
   const next = (settings.rss_feeds || []).filter((f) => f.id !== id);
   updateSetting('rss_feeds', next);
-  markSaved();
 };
 
 const applyRssPreset = (preset) => {
@@ -406,7 +417,10 @@ const cancelEditFeed = () => {
 
 const saveEditFeed = (id) => {
   const cleanUrl = editFeedDraft.url.trim();
-  if (!cleanUrl) return;
+  if (!webLink(cleanUrl)) {
+    rssFeedback.value = { success: false, message: '请输入有效的 HTTP 或 HTTPS 订阅地址' };
+    return;
+  }
   const next = (settings.rss_feeds || []).map((f) =>
     f.id === id
       ? {
@@ -420,7 +434,6 @@ const saveEditFeed = (id) => {
   );
   updateSetting('rss_feeds', next);
   editingFeedId.value = null;
-  markSaved();
 };
 
 // OKX Market Card Management
@@ -441,9 +454,6 @@ const okxPresets = [
   { inst_id: 'XAUT', label: '黄金 XAUT' },
 ];
 
-const enabledOkxCount = computed(
-  () => (settings.okx_tickers || []).filter((t) => t.enabled && t.inst_id).length,
-);
 
 const queryOkxQuotes = async (items) => {
   if (!isTauriRuntime()) {
@@ -472,7 +482,6 @@ const addOkxTickerDirect = (instIdRaw, labelRaw) => {
     current.push({ inst_id: instId, label, enabled: true });
   }
   updateSetting('okx_tickers', current);
-  markSaved();
   return true;
 };
 
@@ -551,7 +560,6 @@ const toggleOkxTicker = (instId, enabled) => {
     t.inst_id === instId ? { ...t, enabled } : t,
   );
   updateSetting('okx_tickers', next);
-  markSaved();
 };
 
 const updateOkxLabel = (instId, label) => {
@@ -560,7 +568,6 @@ const updateOkxLabel = (instId, label) => {
     t.inst_id === instId ? { ...t, label: clean || t.inst_id.split('-')[0] } : t,
   );
   updateSetting('okx_tickers', next);
-  markSaved();
 };
 
 const moveOkxTicker = (idx, dir) => {
@@ -569,13 +576,11 @@ const moveOkxTicker = (idx, dir) => {
   if (target < 0 || target >= list.length) return;
   [list[idx], list[target]] = [list[target], list[idx]];
   updateSetting('okx_tickers', list);
-  markSaved();
 };
 
 const removeOkxTicker = (instId) => {
   const next = (settings.okx_tickers || []).filter((t) => t.inst_id !== instId);
   updateSetting('okx_tickers', next);
-  markSaved();
 };
 
 // Dock & Appearance
@@ -607,7 +612,6 @@ const handleDockEdgeChange = async (edge) => {
       null,
     ).catch(() => {});
   }
-  markSaved();
 };
 
 const handleTargetMonitorChange = async (monitorName) => {
@@ -623,7 +627,6 @@ const handleTargetMonitorChange = async (monitorName) => {
       null,
     ).catch(() => {});
   }
-  markSaved();
 };
 
 const toggleDashboardDrawer = async (open) => {
@@ -644,7 +647,7 @@ const currentCodeSnippet = computed(() => {
     (settings.mqtt_sources || [])[0] ||
     settings.cloudflare;
   const cfUrl = primaryMqtt?.worker_url || 'https://your-relay.workers.dev';
-  const cfPubToken = primaryMqtt?.publish_token || '';
+  const cfPubToken = 'YOUR_PUBLISH_TOKEN';
   const cfChannel = primaryMqtt?.channel || 'stocks';
 
   switch (activeCodeTab.value) {
@@ -755,18 +758,15 @@ const copyCode = async () => {
   }
 };
 
-function markSaved() {
-  saveMessage.value = '已保存并同步至桌面看板';
-  clearTimeout(saveMessageTimer);
-  saveMessageTimer = setTimeout(() => {
-    saveMessage.value = '更改会自动应用';
-  }, 2600);
-}
+const saveStatus = computed(() => {
+  if (settingsSave.state === 'error') return '操作失败 · ' + settingsSave.error;
+  if (settingsSave.state === 'saving' || settingsSave.state === 'pending') return '正在保存…';
+  if (saveMessage.value !== '更改会自动应用') return saveMessage.value;
+  if (settingsSave.state === 'saved') return isTauriRuntime() ? '更改已保存' : '已保存到浏览器';
+  return saveMessage.value;
+});
 
-const saveAndNotify = async () => {
-  await safeInvoke('save_settings', { settings: JSON.parse(JSON.stringify(settings)) }, null).catch(() => {});
-  markSaved();
-};
+const saveAndNotify = () => flushSettings();
 
 const triggerDemoMessage = async () => {
   await safeEmit('ghost://trigger-demo');
@@ -777,10 +777,11 @@ const triggerDemoMessage = async () => {
   }, 2600);
 };
 
-const resetDefaults = () => {
+const resetDefaults = async () => {
   if (!window.confirm('确定恢复默认设置？当前配置将被替换。')) return;
+  if (settings.launch_on_startup && !await updateSetting('launch_on_startup', false)) return;
   resetSettings();
-  markSaved();
+  await flushSettings();
 };
 
 const minimizeWindow = async () => {
@@ -790,19 +791,26 @@ const minimizeWindow = async () => {
 
 const closeWindow = async () => {
   const win = getAppWindow();
-  await win?.close().catch(() => {});
+  if (win) await win.close();
+  else if (await flushSettings()) window.close();
 };
 
+let unlistenClose = null;
 let unlistenCf = null;
 let unlistenRss = null;
 
 onMounted(async () => {
-  document.documentElement.style.background = '#101012';
-  document.body.style.background = '#101012';
+  document.documentElement.style.background = '#0e1320';
+  document.body.style.background = '#0e1320';
   const appEl = document.getElementById('app');
-  if (appEl) appEl.style.background = '#101012';
+  if (appEl) appEl.style.background = '#0e1320';
 
   await initSettingsStore();
+  unlistenClose = await getAppWindow()?.onCloseRequested(async (event) => {
+    if (!await flushSettings() && !window.confirm('设置保存失败，仍要关闭并放弃本次更改吗？')) {
+      event.preventDefault();
+    }
+  });
   const mons = await safeInvoke('get_monitors', {}, []).catch(() => []);
   if (Array.isArray(mons)) availableDisplays.value = mons;
 
@@ -813,8 +821,8 @@ onMounted(async () => {
     if (payload) cfStatus.value = payload;
   });
   unlistenRss = await safeListen('ghost://rss-status', ({ payload }) => {
-    rssBusy.value = false;
     if (!payload) return;
+    rssBusy.value = payload.state === 'syncing';
     if (payload.feedStatuses && typeof payload.feedStatuses === 'object') {
       rssFeedStatuses.value = payload.feedStatuses;
     }
@@ -832,6 +840,8 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   clearTimeout(saveMessageTimer);
+  unlistenClose?.();
+  destroySettingsStore();
   unlistenCf?.();
   unlistenRss?.();
 });
@@ -841,19 +851,15 @@ onBeforeUnmount(() => {
   <div class="prefs">
     <!-- Left Sidebar (matches GhostNotify dual-pane layout) -->
     <aside class="prefs-sidebar">
-      <div class="prefs-drag" data-tauri-drag-region="deep">
-        <span class="prefs-drag-label">GHOSTDISPLAY</span>
-      </div>
-
-      <div class="prefs-brand">
+      <div class="prefs-brand" data-tauri-drag-region="deep">
         <img class="prefs-logo" :src="appLogo" alt="" />
         <div>
           <strong>GhostDisplay</strong>
-          <small>桌面看板 · 偏好设置</small>
+          <small>桌面通知中心</small>
         </div>
       </div>
 
-      <div class="prefs-nav-label">设置</div>
+      <div class="prefs-nav-label">工作区</div>
       <nav class="prefs-nav" aria-label="设置分类">
         <button
           v-for="tab in tabs"
@@ -863,7 +869,7 @@ onBeforeUnmount(() => {
           @click="selectTab(tab.id)"
         >
           <span class="prefs-nav-icon">
-            <IconSvg :name="tab.icon" :size="14" />
+            <component :is="tab.icon" :size="16" />
           </span>
           <span>{{ tab.label }}</span>
           <span
@@ -879,7 +885,7 @@ onBeforeUnmount(() => {
         <span class="prefs-footer-status">
           <i :class="{ online: settings.top_panel_mode !== 'system' }"></i>
           顶部看板
-          <b>{{ settings.top_panel_mode === 'system' ? '系统监控' : `OKX (${enabledOkxCount})` }}</b>
+          <b>{{ modes.find(m => m.id === settings.top_panel_mode)?.name }}</b>
         </span>
         <span class="prefs-footer-status">
           <i :class="{ online: cfConnected }"></i>
@@ -912,8 +918,69 @@ onBeforeUnmount(() => {
       </header>
 
       <section ref="scrollContainer" class="prefs-scroll" aria-label="设置内容">
-        <!-- TAB 0: 顶部行情卡片 (OKX) -->
-        <div class="prefs-page" v-if="activeTab === 'market'">
+        <div v-if="activeTab === 'home'" class="prefs-page">
+          <div class="prefs-heading">
+            <h1>我的看板</h1>
+            <p>选择打开看板时看到的内容。更改会自动应用到桌面。</p>
+          </div>
+          <h2>顶部小组件</h2>
+          <div class="mode-grid">
+            <button v-for="mode in modes" :key="mode.id" type="button"
+                    :aria-pressed="settings.top_panel_mode === mode.id"
+                    @click="updateSetting('top_panel_mode', mode.id)">
+              <span v-if="mode.id === 'today'" class="preview-clock"><Daybreak preview /></span>
+              <span v-else-if="mode.id === 'system'" class="mini-gauges">
+                <i v-for="v in [40, 75, 56]" :key="v" :style="{ '--value': v + '%' }"></i>
+              </span>
+              <span v-else-if="mode.id === 'ticker'" class="mini-chart">
+                <svg viewBox="0 0 100 40" width="100%" height="100%" aria-hidden="true">
+                  <path d="M0 32L12 22 21 26 32 14 42 18 53 11 64 25 73 18 83 21 100 5V40H0" fill="#5dd7b122"/>
+                  <path d="M0 32L12 22 21 26 32 14 42 18 53 11 64 25 73 18 83 21 100 5" stroke="#68dbb9" stroke-width="2" fill="none"/>
+                </svg>
+              </span>
+              <span v-else class="mini-list"><i></i><i></i><i></i></span>
+              <b>{{ mode.name }} <Check v-if="settings.top_panel_mode === mode.id" :size="14" /></b>
+            </button>
+          </div>
+          <h2>个性化</h2>
+          <div class="prefs-group">
+            <div class="prefs-row">
+              <strong>看板主题</strong>
+              <div class="theme-list">
+                <button v-for="theme in themes" :key="theme.id" type="button" :data-swatch="theme.id"
+                        :aria-pressed="settings.theme === theme.id" @click="updateSetting('theme', theme.id)">
+                  <i></i>{{ theme.label }}
+                </button>
+              </div>
+            </div>
+            <div class="prefs-row">
+              <strong>强调色</strong>
+              <div class="swatches">
+                <button v-for="(label, hex) in colors" :key="hex" type="button" :title="label"
+                        :style="{ background: hex }" :aria-pressed="settings.accent_color === hex"
+                        @click="updateSetting('accent_color', hex)">
+                  <Check v-if="settings.accent_color === hex" :size="14" />
+                </button>
+              </div>
+            </div>
+            <div class="prefs-row">
+              <div><strong>紧凑列表</strong><p>隐藏摘要和缩略图，点击消息可查看完整内容。</p></div>
+              <label class="prefs-switch">
+                <input type="checkbox" aria-label="紧凑列表" v-model="settings.compact_list" />
+                <span></span>
+              </label>
+            </div>
+          </div>
+          <h2>快捷操作</h2>
+          <div class="prefs-group">
+            <div class="prefs-row"><strong>搜索消息</strong><kbd>Ctrl + F</kbd></div>
+            <div class="prefs-row"><strong>新建本地提醒</strong><kbd>Ctrl + N</kbd></div>
+            <div class="prefs-row"><strong>返回列表或关闭编辑器</strong><kbd>Esc</kbd></div>
+            <div class="prefs-row" v-if="settings.hotkey_enabled"><strong>展开或收起看板</strong><kbd>{{ settings.hotkey_toggle_drawer }}</kbd></div>
+          </div>
+        </div>
+
+        <div class="prefs-page" v-else-if="activeTab === 'market'">
           <div class="prefs-heading">
             <h1>行情卡片 (欧易 OKX)</h1>
             <p>配置桌面看板顶部区域显示内容，接入欧易 <code>/api/v5/market/ticker</code> 实时行情与涨跌幅。</p>
@@ -924,13 +991,15 @@ onBeforeUnmount(() => {
             <div class="prefs-row">
               <div>
                 <strong>顶部卡片内容</strong>
-                <p>自由切换显示欧易实时行情或电脑 CPU / 内存 / GPU 监控</p>
+                <p>切换为实时行情后，下方设置将在看板生效</p>
               </div>
               <select
                 class="prefs-select"
                 :value="settings.top_panel_mode"
-                @change="updateSetting('top_panel_mode', $event.target.value); markSaved()"
+                @change="updateSetting('top_panel_mode', $event.target.value)"
               >
+                <option value="today">山景时钟</option>
+                <option value="inbox">仅消息</option>
                 <option value="ticker">欧易实时行情 (OKX)</option>
                 <option value="system">系统硬件监控 (CPU/RAM/GPU)</option>
               </select>
@@ -944,7 +1013,7 @@ onBeforeUnmount(() => {
               <select
                 class="prefs-select"
                 :value="settings.okx_poll_interval_sec"
-                @change="updateSetting('okx_poll_interval_sec', Number($event.target.value)); markSaved()"
+                @change="updateSetting('okx_poll_interval_sec', Number($event.target.value))"
               >
                 <option :value="15">每 15 秒</option>
                 <option :value="30">每 30 秒 (默认)</option>
@@ -961,7 +1030,7 @@ onBeforeUnmount(() => {
               <select
                 class="prefs-select"
                 :value="settings.okx_change_basis"
-                @change="updateSetting('okx_change_basis', $event.target.value); markSaved()"
+                @change="updateSetting('okx_change_basis', $event.target.value)"
               >
                 <option value="24h">24h 滚动涨跌幅 (open24h)</option>
                 <option value="utc8">今日零点涨跌幅 (UTC+8)</option>
@@ -973,7 +1042,7 @@ onBeforeUnmount(() => {
               <select
                 class="prefs-select"
                 :value="settings.okx_color_scheme"
-                @change="updateSetting('okx_color_scheme', $event.target.value); markSaved()"
+                @change="updateSetting('okx_color_scheme', $event.target.value)"
               >
                 <option value="green_up">绿涨红跌 (欧易 / 国际)</option>
                 <option value="red_up">红涨绿跌 (A 股习惯)</option>
@@ -992,7 +1061,7 @@ onBeforeUnmount(() => {
                 <input
                   type="checkbox"
                   :checked="settings.okx_show_high_low"
-                  @change="updateSetting('okx_show_high_low', $event.target.checked); markSaved()"
+                  @change="updateSetting('okx_show_high_low', $event.target.checked)"
                 />
                 <span></span>
               </label>
@@ -1007,7 +1076,7 @@ onBeforeUnmount(() => {
                 <input
                   type="checkbox"
                   :checked="settings.okx_show_volume"
-                  @change="updateSetting('okx_show_volume', $event.target.checked); markSaved()"
+                  @change="updateSetting('okx_show_volume', $event.target.checked)"
                 />
                 <span></span>
               </label>
@@ -1022,7 +1091,7 @@ onBeforeUnmount(() => {
                 <input
                   type="checkbox"
                   :checked="settings.okx_show_open"
-                  @change="updateSetting('okx_show_open', $event.target.checked); markSaved()"
+                  @change="updateSetting('okx_show_open', $event.target.checked)"
                 />
                 <span></span>
               </label>
@@ -1369,7 +1438,7 @@ onBeforeUnmount(() => {
               <select
                 class="prefs-select"
                 :value="settings.rss_poll_interval_min"
-                @change="updateSetting('rss_poll_interval_min', Number($event.target.value)); markSaved()"
+                @change="updateSetting('rss_poll_interval_min', Number($event.target.value))"
               >
                 <option :value="5">每 5 分钟</option>
                 <option :value="10">每 10 分钟</option>
@@ -1383,7 +1452,7 @@ onBeforeUnmount(() => {
               <select
                 class="prefs-select"
                 :value="settings.rss_max_items_per_feed"
-                @change="updateSetting('rss_max_items_per_feed', Number($event.target.value)); markSaved()"
+                @change="updateSetting('rss_max_items_per_feed', Number($event.target.value))"
               >
                 <option :value="3">3 条</option>
                 <option :value="5">5 条</option>
@@ -1551,7 +1620,7 @@ onBeforeUnmount(() => {
                 <input
                   type="checkbox"
                   :checked="settings.auto_collapse_on_leave"
-                  @change="updateSetting('auto_collapse_on_leave', $event.target.checked); markSaved()"
+                  @change="updateSetting('auto_collapse_on_leave', $event.target.checked)"
                 />
                 <span></span>
               </label>
@@ -1595,7 +1664,7 @@ onBeforeUnmount(() => {
               <select
                 class="prefs-select"
                 :value="settings.theme"
-                @change="updateSetting('theme', $event.target.value); markSaved()"
+                @change="updateSetting('theme', $event.target.value)"
               >
                 <option v-for="t in themes" :key="t.id" :value="t.id">{{ t.label }}</option>
               </select>
@@ -1642,7 +1711,7 @@ onBeforeUnmount(() => {
               <select
                 class="prefs-select"
                 :value="settings.font_family"
-                @change="updateSetting('font_family', $event.target.value); markSaved()"
+                @change="updateSetting('font_family', $event.target.value)"
               >
                 <option value="Segoe UI Variable">Segoe UI Variable</option>
                 <option value="Microsoft YaHei UI">微软雅黑</option>
@@ -1666,8 +1735,8 @@ onBeforeUnmount(() => {
             </div>
             <div class="prefs-row">
               <div>
-                <strong>最大展示条数</strong>
-                <p>在信息流中最多保留显示的条数</p>
+                <strong>每页消息条数</strong>
+                <p>滚动到列表底部可加载更多，最多保留 200 条消息</p>
               </div>
               <div class="prefs-range">
                 <input
@@ -1702,7 +1771,7 @@ onBeforeUnmount(() => {
                 <input
                   type="checkbox"
                   :checked="settings.always_on_top"
-                  @change="updateSetting('always_on_top', $event.target.checked); markSaved()"
+                  @change="updateSetting('always_on_top', $event.target.checked)"
                 />
                 <span></span>
               </label>
@@ -1717,7 +1786,7 @@ onBeforeUnmount(() => {
                 <input
                   type="checkbox"
                   :checked="settings.click_through"
-                  @change="updateSetting('click_through', $event.target.checked); markSaved()"
+                  @change="updateSetting('click_through', $event.target.checked)"
                 />
                 <span></span>
               </label>
@@ -1732,7 +1801,7 @@ onBeforeUnmount(() => {
                 <input
                   type="checkbox"
                   :checked="settings.alt_hover_override"
-                  @change="updateSetting('alt_hover_override', $event.target.checked); markSaved()"
+                  @change="updateSetting('alt_hover_override', $event.target.checked)"
                 />
                 <span></span>
               </label>
@@ -1747,7 +1816,7 @@ onBeforeUnmount(() => {
                 <input
                   type="checkbox"
                   :checked="settings.auto_collapse_on_leave"
-                  @change="updateSetting('auto_collapse_on_leave', $event.target.checked); markSaved()"
+                  @change="updateSetting('auto_collapse_on_leave', $event.target.checked)"
                 />
                 <span></span>
               </label>
@@ -1762,7 +1831,7 @@ onBeforeUnmount(() => {
                 <input
                   type="checkbox"
                   :checked="settings.auto_expand_drawer"
-                  @change="updateSetting('auto_expand_drawer', $event.target.checked); markSaved()"
+                  @change="updateSetting('auto_expand_drawer', $event.target.checked)"
                 />
                 <span></span>
               </label>
@@ -1777,7 +1846,7 @@ onBeforeUnmount(() => {
                 <input
                   type="checkbox"
                   :checked="settings.auto_hide"
-                  @change="updateSetting('auto_hide', $event.target.checked); markSaved()"
+                  @change="updateSetting('auto_hide', $event.target.checked)"
                 />
                 <span></span>
               </label>
@@ -1792,7 +1861,7 @@ onBeforeUnmount(() => {
                 <input
                   type="checkbox"
                   :checked="settings.dim_on_blur"
-                  @change="updateSetting('dim_on_blur', $event.target.checked); markSaved()"
+                  @change="updateSetting('dim_on_blur', $event.target.checked)"
                 />
                 <span></span>
               </label>
@@ -1828,7 +1897,7 @@ onBeforeUnmount(() => {
                 <input
                   type="checkbox"
                   :checked="settings.sound_enabled"
-                  @change="updateSetting('sound_enabled', $event.target.checked); markSaved()"
+                  @change="updateSetting('sound_enabled', $event.target.checked)"
                 />
                 <span></span>
               </label>
@@ -1845,7 +1914,7 @@ onBeforeUnmount(() => {
               <select
                 class="prefs-select"
                 :value="settings.tray_left_click_action || 'settings'"
-                @change="updateSetting('tray_left_click_action', $event.target.value); markSaved()"
+                @change="updateSetting('tray_left_click_action', $event.target.value)"
               >
                 <option value="settings">打开 / 关闭偏好设置</option>
                 <option value="drawer">展开 / 收起桌面看板</option>
@@ -1861,7 +1930,7 @@ onBeforeUnmount(() => {
                 <input
                   type="checkbox"
                   :checked="settings.hotkey_enabled"
-                  @change="updateSetting('hotkey_enabled', $event.target.checked); markSaved()"
+                  @change="updateSetting('hotkey_enabled', $event.target.checked)"
                 />
                 <span></span>
               </label>
@@ -1877,7 +1946,7 @@ onBeforeUnmount(() => {
                 type="text"
                 :value="settings.hotkey_toggle_drawer"
                 placeholder="Alt+G"
-                @change="updateSetting('hotkey_toggle_drawer', $event.target.value.trim()); markSaved()"
+                @change="updateSetting('hotkey_toggle_drawer', $event.target.value.trim())"
               />
             </div>
 
@@ -1891,7 +1960,7 @@ onBeforeUnmount(() => {
                 type="text"
                 :value="settings.hotkey_toggle_passthrough"
                 placeholder="Alt+Shift+P"
-                @change="updateSetting('hotkey_toggle_passthrough', $event.target.value.trim()); markSaved()"
+                @change="updateSetting('hotkey_toggle_passthrough', $event.target.value.trim())"
               />
             </div>
           </div>
@@ -1921,6 +1990,7 @@ onBeforeUnmount(() => {
           </div>
 
           <h2>调用示例</h2>
+          <p v-if="activeCodeTab !== 'ws_json'">复制后请将 YOUR_PUBLISH_TOKEN 替换为发布令牌。</p>
           <div class="prefs-code-tabs" aria-label="代码示例语言">
             <button
               v-for="item in codeTabs"
@@ -1956,7 +2026,7 @@ onBeforeUnmount(() => {
                 <input
                   type="checkbox"
                   :checked="settings.launch_on_startup"
-                  @change="updateSetting('launch_on_startup', $event.target.checked); markSaved()"
+                  @change="updateSetting('launch_on_startup', $event.target.checked)"
                 />
                 <span></span>
               </label>
@@ -1970,7 +2040,7 @@ onBeforeUnmount(() => {
                 <input
                   type="checkbox"
                   :checked="settings.skip_taskbar"
-                  @change="updateSetting('skip_taskbar', $event.target.checked); markSaved()"
+                  @change="updateSetting('skip_taskbar', $event.target.checked)"
                 />
                 <span></span>
               </label>
@@ -1980,7 +2050,7 @@ onBeforeUnmount(() => {
               <select
                 class="prefs-select"
                 :value="settings.refresh_interval_ms"
-                @change="updateSetting('refresh_interval_ms', Number($event.target.value)); markSaved()"
+                @change="updateSetting('refresh_interval_ms', Number($event.target.value))"
               >
                 <option :value="1000">1.0 秒</option>
                 <option :value="2000">2.0 秒</option>
@@ -1997,7 +2067,6 @@ onBeforeUnmount(() => {
               <input
                 class="prefs-input wide"
                 v-model.trim="settings.ws_endpoint"
-                @change="markSaved"
                 placeholder="ws://127.0.0.1:8765/events"
               />
             </div>
@@ -2007,7 +2076,7 @@ onBeforeUnmount(() => {
                 <input
                   type="checkbox"
                   :checked="settings.ws_auto_connect"
-                  @change="updateSetting('ws_auto_connect', $event.target.checked); markSaved()"
+                  @change="updateSetting('ws_auto_connect', $event.target.checked)"
                 />
                 <span></span>
               </label>
@@ -2017,7 +2086,6 @@ onBeforeUnmount(() => {
               <input
                 class="prefs-input wide"
                 v-model.trim="settings.http_endpoint"
-                @change="markSaved"
                 placeholder="http://127.0.0.1:8080/api/messages"
               />
             </div>
@@ -2028,7 +2096,7 @@ onBeforeUnmount(() => {
       <footer class="prefs-bottom">
         <button type="button" @click="resetDefaults">恢复默认</button>
         <div>
-          <span class="prefs-save-status" role="status">{{ saveMessage }}</span>
+          <span class="prefs-save-status" :class="{ failed: settingsSave.state === 'error' }" role="status" :title="saveStatus">{{ saveStatus }}</span>
           <button type="button" @click="triggerDemoMessage">发送模拟消息</button>
           <button type="button" class="primary" @click="saveAndNotify">应用设置</button>
         </div>
@@ -2038,54 +2106,35 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-/* Exact GhostNotify .prefs dual-pane native desktop layout */
 .prefs {
+  --prefs-accent: color-mix(in srgb, var(--accent) 76%, #fff);
+  color-scheme: dark;
   display: flex;
   width: 100vw;
   height: 100vh;
   overflow: hidden;
   color: #ededf0;
-  background: #101012;
+  background: #0e1320;
   font: 13px/1.45 'Segoe UI', 'Microsoft YaHei UI', sans-serif;
   user-select: none;
 }
 
 .prefs-sidebar {
-  width: 230px;
+  width: 207px;
   flex: none;
   display: flex;
   flex-direction: column;
-  background: linear-gradient(180deg, #212123 0%, #1a1a1c 100%);
-  border-right: 1px solid #343436;
+  background: radial-gradient(ellipse 100% 40% at 30% 0%, #24304a, transparent), #141a28;
+  border-right: 1px solid #ffffff10;
   box-shadow: inset -1px 0 #0004;
   padding: 0 12px 15px;
-}
-
-.prefs-drag {
-  height: 43px;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding-left: 4px;
-  cursor: grab;
-}
-
-.prefs-drag:active {
-  cursor: grabbing;
-}
-
-.prefs-drag-label {
-  color: #77777c;
-  font-size: 10px;
-  font-weight: 600;
-  letter-spacing: 0.14em;
 }
 
 .prefs-brand {
   display: flex;
   align-items: center;
   gap: 11px;
-  padding: 14px 8px 20px;
+  padding: 23px 6px 26px; cursor: grab;
 }
 
 .prefs-brand strong {
@@ -2097,7 +2146,7 @@ onBeforeUnmount(() => {
 
 .prefs-brand small {
   display: block;
-  color: #88888c;
+  color: #9baac4;
   font-size: 11px;
   margin-top: 2px;
 }
@@ -2114,7 +2163,7 @@ onBeforeUnmount(() => {
 
 .prefs-nav-label {
   padding: 0 9px 8px;
-  color: #85858a;
+  color: #9baac4;
   font-size: 10px;
   font-weight: 600;
   letter-spacing: 0.06em;
@@ -2131,7 +2180,7 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 10px;
   width: 100%;
-  min-height: 36px;
+  min-height: 40px;
   padding: 4px 8px;
   text-align: left;
   border: 0;
@@ -2148,8 +2197,8 @@ onBeforeUnmount(() => {
 }
 
 .prefs-nav button.selected {
-  background: #3a3a3d;
-  color: #fff;
+  background: var(--accent-soft);
+  color: var(--prefs-accent);
   box-shadow: inset 0 1px #ffffff0c;
 }
 
@@ -2159,14 +2208,14 @@ onBeforeUnmount(() => {
   display: grid;
   place-items: center;
   border-radius: 5px;
-  background: #ffffff12;
-  color: #dedee0;
+  background: transparent;
+  color: #a6b4cc;
   flex: none;
 }
 
 .prefs-nav button.selected .prefs-nav-icon {
-  background: #ffffff1c;
-  color: #fff;
+  background: transparent;
+  color: var(--prefs-accent);
 }
 
 .prefs-indicator {
@@ -2185,7 +2234,7 @@ onBeforeUnmount(() => {
   margin-top: auto;
   padding: 14px 8px 0;
   border-top: 1px solid #ffffff10;
-  color: #77777b;
+  color: #9baac4;
   display: flex;
   flex-direction: column;
   gap: 9px;
@@ -2221,7 +2270,7 @@ onBeforeUnmount(() => {
 .prefs-footer-status b {
   margin-left: auto;
   font-weight: 400;
-  color: #88888e;
+  color: #9baac4;
 }
 
 .prefs-main {
@@ -2229,7 +2278,7 @@ onBeforeUnmount(() => {
   flex: 1;
   display: flex;
   flex-direction: column;
-  background: #101012;
+  background: #0e1320;
 }
 
 .prefs-toolbar {
@@ -2240,7 +2289,7 @@ onBeforeUnmount(() => {
   justify-content: space-between;
   padding: 0 20px;
   color: #ededed;
-  background: #111113;
+  background: #0e1320;
   border-bottom: 1px solid #ffffff0a;
   font-weight: 600;
   cursor: grab;
@@ -2251,7 +2300,7 @@ onBeforeUnmount(() => {
 }
 
 .prefs-crumb {
-  color: #77777b;
+  color: #9baac4;
   font-weight: 400;
 }
 
@@ -2322,7 +2371,7 @@ onBeforeUnmount(() => {
 }
 
 .prefs-scroll::-webkit-scrollbar-thumb {
-  border: 2px solid #101012;
+  border: 2px solid #0e1320;
   background: #505054;
   border-radius: 999px;
 }
@@ -2346,7 +2395,7 @@ onBeforeUnmount(() => {
 
 .prefs-heading p {
   font-size: 12px;
-  color: #8e8e93;
+  color: #9baac4;
   line-height: 1.6;
   margin: 5px 0 0;
 }
@@ -2355,11 +2404,11 @@ onBeforeUnmount(() => {
   font-size: 12px;
   font-weight: 600;
   color: #dedee0;
-  margin: 22px 10px 10px;
+  margin: 22px 0 10px;
 }
 
 .prefs-group {
-  background: #1b1b1e;
+  background: #181f2f;
   border: 1px solid #ffffff0b;
   border-radius: 11px;
   padding: 0 14px;
@@ -2390,8 +2439,8 @@ onBeforeUnmount(() => {
 }
 
 .prefs-row p {
-  font-size: 11px;
-  color: #909095;
+  font-size: 12px;
+  color: #9baac4;
   line-height: 1.45;
   margin: 3px 0 0;
   max-width: 350px;
@@ -2406,7 +2455,7 @@ onBeforeUnmount(() => {
   height: 30px;
   border: 1px solid #ffffff20;
   border-radius: 6px;
-  background: #252528;
+  background: #232c40;
   color: #f0f0f2;
   padding: 0 9px;
   font-size: 12px;
@@ -2447,7 +2496,7 @@ onBeforeUnmount(() => {
 }
 
 .prefs-select option {
-  background: #242426;
+  background: #232c40;
 }
 
 .prefs-switch {
@@ -2488,7 +2537,7 @@ onBeforeUnmount(() => {
 }
 
 .prefs-switch input:checked + span {
-  background: #3997f7;
+  background: var(--prefs-accent);
 }
 
 .prefs-switch input:checked + span:after {
@@ -2504,7 +2553,7 @@ onBeforeUnmount(() => {
 
 .prefs-range input {
   width: 120px;
-  accent-color: #419dff;
+  accent-color: var(--prefs-accent);
   cursor: pointer;
 }
 
@@ -2605,7 +2654,7 @@ onBeforeUnmount(() => {
 
 .prefs-del-btn {
   border: 1px solid #414144;
-  background: #2b2b2e;
+  background: #232c40;
   color: #ff9494;
   border-radius: 6px;
   padding: 4px 9px;
@@ -2637,7 +2686,7 @@ onBeforeUnmount(() => {
 .prefs-inline-actions button {
   min-height: 30px;
   border: 1px solid #414144;
-  background: #2b2b2e;
+  background: #232c40;
   color: #e7e7e9;
   border-radius: 6px;
   padding: 6px 11px;
@@ -2655,9 +2704,10 @@ onBeforeUnmount(() => {
 
 .prefs-actions button.primary,
 .prefs-bottom button.primary {
-  background: #398ee6;
-  border-color: #398ee6;
-  color: #fff;
+  background: var(--prefs-accent);
+  border-color: var(--prefs-accent);
+  color: #091223;
+  font-weight: 600;
 }
 
 .prefs-actions button.primary:hover,
@@ -2713,7 +2763,7 @@ onBeforeUnmount(() => {
 .prefs-code {
   position: relative;
   overflow: auto;
-  background: #1b1b1d;
+  background: #181f2f;
   border: 1px solid #ffffff0b;
   border-radius: 10px;
   padding: 16px;
@@ -2738,14 +2788,76 @@ onBeforeUnmount(() => {
   margin: 0;
   padding: 12px 28px;
   flex: none;
-  background: #141416;
+  background: #121927;
   border-top: 1px solid #ffffff14;
   justify-content: space-between;
 }
 
+.prefs-save-status.failed { color: var(--status-danger); }
 .prefs-save-status {
-  color: #929298;
+  max-width: 280px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: #9baac4;
   font-size: 11px;
   white-space: nowrap;
+}
+.mode-grid { display:grid; grid-template-columns:repeat(4, minmax(0,1fr)); gap:10px; }
+.mode-grid button {
+  min-width:0; overflow:hidden; border-radius:13px; padding:6px;
+  background:#1b2130; color:#becbe2; border:1px solid #ffffff16; cursor:pointer;
+}
+.mode-grid button:hover, .theme-list button:hover { border-color:#ffffff50; }
+.mode-grid button[aria-pressed=true], .theme-list button[aria-pressed=true] {
+  border-color:var(--prefs-accent); background:var(--accent-soft); color:var(--prefs-accent);
+}
+.mode-grid button > span {
+  position:relative; height:61px; background:#101623; border-radius:9px; display:flex;
+  align-items:center; justify-content:center; gap:6px; overflow:hidden; padding:7px;
+}
+.mode-grid b {
+  display:flex; justify-content:center; gap:4px; align-items:center;
+  padding:9px 0 3px; font-size:12px; font-weight:600;
+}
+.preview-clock :deep(.daybreak) { width:200%; height:122px; position:absolute; transform:scale(.5); pointer-events:none; }
+.preview-clock :deep(.panorama) { width:122%; left:-22%; }
+.preview-clock :deep(.clock-copy) { padding-left:12px; }
+.preview-clock :deep(.clock-copy span) { display:none; }
+.mini-gauges i { width:24%; aspect-ratio:1; border-radius:50%; background:conic-gradient(#87b8ff var(--value),#ffffff18 0); mask:radial-gradient(closest-side,transparent 68%,#000 70%); }
+.mini-gauges i + i { background:conic-gradient(#b7a3fc var(--value),#ffffff18 0); }
+.mini-gauges i:last-child { background:conic-gradient(#75debd var(--value),#ffffff18 0); }
+.mini-list { flex-direction:column; }
+.mini-list i { width:85%; height:10px; background:linear-gradient(90deg,#829dd2 8%,transparent 8% 12%,#364259 12%); border-radius:3px; }
+.theme-list,.swatches { display:flex; gap:8px; align-items:center; flex-wrap:wrap; justify-content:flex-end; }
+.theme-list button, .swatches button {
+  display:inline-flex; gap:6px; align-items:center; justify-content:center; background:#232a3b;
+  border-radius:8px; border:1px solid #ffffff14; font-size:11px; padding:7px 9px; cursor:pointer;
+}
+.theme-list i { width:13px; height:13px; background:#0b0e19; border:1px solid #ffffff33; border-radius:50%; }
+[data-swatch=midnight] i { background:#263d74; }
+[data-swatch=slate] i { background:#626c7d; }
+[data-swatch=frost] i { background:#edf2fa; }
+.swatches button { padding:0; width:22px; height:22px; color:#0f1726; border-radius:50%; }
+.swatches button[aria-pressed=true] { outline:1px solid #fff8; outline-offset:2px; }
+kbd { font: 12px var(--font-mono); color:#c6d1e7; background:#252e42; padding:4px 8px; border-radius:6px; }
+.prefs-switch:has(input:focus-visible) { outline:2px solid var(--prefs-accent); outline-offset:2px; border-radius:99px; }
+.prefs-row:has(.theme-list) > strong { flex:none; }
+.prefs-sidebar { overflow:auto; scrollbar-width:thin; }
+.prefs-bottom > div { min-width:0; }
+.prefs-bottom button { flex:none; white-space:nowrap; }
+.prefs-bottom .prefs-save-status { min-width:0; }
+.prefs-feed-edit .prefs-input { max-width:100%; }
+@media (max-width:800px) {
+  .prefs-sidebar { width:186px; }
+  .prefs-scroll { padding:20px; }
+  .prefs-bottom { padding-inline:16px; }
+  .theme-list { gap:5px; }
+  .theme-list button { padding:5px; }
+}
+@media (max-height:600px) {
+  .prefs-nav button { min-height:32px; }
+  .prefs-brand { padding-block:13px; }
+  .prefs-side-footer { gap:5px; }
 }
 </style>

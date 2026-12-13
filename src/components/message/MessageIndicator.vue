@@ -221,6 +221,8 @@ defineExpose({ pillEl });
     title="移到此处或点击展开 · 长按选中拖动位置"
     @pointerenter="handlePointerEnter"
     @pointerleave="handlePointerLeave"
+    @keydown.enter.prevent="emit('expand')"
+    @keydown.space.prevent="emit('expand')"
     @pointerdown="handlePointerDown"
   >
     <span class="indicator-bar" />

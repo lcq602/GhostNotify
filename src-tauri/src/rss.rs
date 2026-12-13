@@ -1,4 +1,9 @@
-use futures_util::future::join_all;
+use chrono::{DateTime, NaiveDate, NaiveDateTime};
+use futures_util::stream::{self, StreamExt};
+use reqwest::{Client, Response};
+
+const MAX_FEED_BYTES: usize = 4 * 1024 * 1024;
+const MAX_PARALLEL_FEEDS: usize = 4;
 use quick_xml::events::Event;
 use quick_xml::reader::Reader;
 use serde_json::json;
@@ -39,6 +44,45 @@ pub async fn fetch_single_feed(
     max_items: usize,
     net_cfg: &CloudflareConfig,
 ) -> RssFetchResult {
+    let client = build_http_client(net_cfg);
+    fetch_with_client(feed, max_items, &client).await
+}
+
+async fn read_body(mut response: Response, limit: usize) -> Result<String, String> {
+    let encoding = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|content_type| {
+            content_type.split(';').skip(1).find_map(|part| {
+                let (name, label) = part.split_once('=')?;
+                if !name.trim().eq_ignore_ascii_case("charset") {
+                    return None;
+                }
+                encoding_rs::Encoding::for_label(label.trim().trim_matches('"').as_bytes())
+            })
+        })
+        .unwrap_or(encoding_rs::UTF_8);
+    // Limit decoded bytes even when Content-Length is missing or the body is compressed.
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| format_reqwest_error(&e))?
+    {
+        if chunk.len() > limit - bytes.len() {
+            return Err("订阅内容过大，单个订阅源上限为 4 MiB".into());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(encoding.decode(&bytes).0.into_owned())
+}
+
+async fn fetch_with_client(
+    feed: &RssFeedConfig,
+    max_items: usize,
+    client: &Result<Client, String>,
+) -> RssFetchResult {
     let url = feed.url.trim();
     if url.is_empty() || (!url.starts_with("http://") && !url.starts_with("https://")) {
         return RssFetchResult {
@@ -49,14 +93,14 @@ pub async fn fetch_single_feed(
         };
     }
 
-    let client = match build_http_client(net_cfg) {
+    let client = match client {
         Ok(c) => c,
         Err(e) => {
             return RssFetchResult {
                 feed_id: feed.id.clone(),
                 feed_title: None,
                 messages: Vec::new(),
-                error: Some(e),
+                error: Some(e.clone()),
             };
         }
     };
@@ -94,7 +138,7 @@ pub async fn fetch_single_feed(
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .eq_ignore_ascii_case("challenge");
-        let body_preview = response.text().await.unwrap_or_default();
+        let body_preview = read_body(response, 64 * 1024).await.unwrap_or_default();
         let is_cf_challenge = cf_mitigated
             || body_preview.contains("challenges.cloudflare.com")
             || body_preview.contains("<title>Just a moment...</title>");
@@ -113,7 +157,7 @@ pub async fn fetch_single_feed(
         };
     }
 
-    let body = match response.text().await {
+    let body = match read_body(response, MAX_FEED_BYTES).await {
         Ok(text) => text,
         Err(e) => {
             return RssFetchResult {
@@ -133,14 +177,15 @@ pub async fn fetch_all_feeds(
     max_items: usize,
     net_cfg: CloudflareConfig,
 ) -> Vec<RssFetchResult> {
-    let tasks = feeds
-        .into_iter()
-        .filter(|f| f.enabled)
+    let client = build_http_client(&net_cfg);
+    stream::iter(feeds.into_iter().filter(|f| f.enabled))
         .map(|feed| {
-            let cfg_ref = &net_cfg;
-            async move { fetch_single_feed(&feed, max_items, cfg_ref).await }
-        });
-    join_all(tasks).await
+            let shared = &client;
+            async move { fetch_with_client(&feed, max_items, shared).await }
+        })
+        .buffered(MAX_PARALLEL_FEEDS)
+        .collect()
+        .await
 }
 
 fn parse_feed_xml(xml: &str, feed: &RssFeedConfig, max_items: usize) -> RssFetchResult {
@@ -161,50 +206,45 @@ fn parse_feed_xml(xml: &str, feed: &RssFeedConfig, max_items: usize) -> RssFetch
                 if tag == "item" || tag == "entry" {
                     current = Some(RawEntry::default());
                 } else if tag == "link" {
-                    if let Some(ref mut entry) = current {
-                        if let Some(href) = extract_atom_link(e) {
-                            if entry.link.is_empty() {
-                                entry.link = href;
-                            }
-                        }
+                    if let Some(ref mut entry) = current
+                        && let Some(href) = extract_atom_link(e)
+                        && entry.link.is_empty()
+                    {
+                        entry.link = href;
                     }
-                } else if matches!(tag.as_str(), "enclosure" | "content" | "thumbnail") {
-                    if let Some(ref mut entry) = current {
-                        if let Some(img_url) = extract_media_image_url(e, &tag) {
-                            push_unique_image(&mut entry.images, img_url);
-                        }
-                    }
+                } else if matches!(tag.as_str(), "enclosure" | "content" | "thumbnail")
+                    && let Some(ref mut entry) = current
+                    && let Some(img_url) = extract_media_image_url(e, &tag)
+                {
+                    push_unique_image(&mut entry.images, img_url);
                 }
                 stack.push(tag);
             }
             Ok(Event::Empty(ref e)) => {
                 let tag = e.local_name().as_ref().to_lowercase();
                 if tag == "link" {
-                    if let Some(ref mut entry) = current {
-                        if let Some(href) = extract_atom_link(e) {
-                            if entry.link.is_empty() {
-                                entry.link = href;
-                            }
-                        }
+                    if let Some(ref mut entry) = current
+                        && let Some(href) = extract_atom_link(e)
+                        && entry.link.is_empty()
+                    {
+                        entry.link = href;
                     }
-                } else if matches!(tag.as_str(), "enclosure" | "content" | "thumbnail") {
-                    if let Some(ref mut entry) = current {
-                        if let Some(img_url) = extract_media_image_url(e, &tag) {
-                            push_unique_image(&mut entry.images, img_url);
-                        }
-                    }
+                } else if matches!(tag.as_str(), "enclosure" | "content" | "thumbnail")
+                    && let Some(ref mut entry) = current
+                    && let Some(img_url) = extract_media_image_url(e, &tag)
+                {
+                    push_unique_image(&mut entry.images, img_url);
                 }
             }
             Ok(Event::End(ref e)) => {
                 let tag = e.local_name().as_ref().to_lowercase();
-                if tag == "item" || tag == "entry" {
-                    if let Some(entry) = current.take() {
-                        if !entry.title.trim().is_empty() || !entry.summary.trim().is_empty() {
-                            entries.push(entry);
-                            if entries.len() >= max_items {
-                                break;
-                            }
-                        }
+                if (tag == "item" || tag == "entry")
+                    && let Some(entry) = current.take()
+                    && (!entry.title.trim().is_empty() || !entry.summary.trim().is_empty())
+                {
+                    entries.push(entry);
+                    if entries.len() >= max_items {
+                        break;
                     }
                 }
                 if let Some(pos) = stack.iter().rposition(|t| t == &tag) {
@@ -284,6 +324,7 @@ fn parse_feed_xml(xml: &str, feed: &RssFeedConfig, max_items: usize) -> RssFetch
                 timestamp,
                 read: false,
                 pinned: false,
+                snoozed_until: 0,
                 images,
                 metadata: Some(json!({
                     "link": link,
@@ -327,7 +368,9 @@ fn extract_atom_link(e: &quick_xml::events::BytesStart<'_>) -> Option<String> {
 
 fn is_valid_image_url(raw: &str) -> bool {
     let trimmed = raw.trim();
-    trimmed.starts_with("https://") || trimmed.starts_with("http://") || trimmed.starts_with("data:image/")
+    trimmed.starts_with("https://")
+        || trimmed.starts_with("http://")
+        || trimmed.starts_with("data:image/")
 }
 
 fn push_unique_image(images: &mut Vec<String>, candidate: String) {
@@ -547,116 +590,50 @@ fn now_unix_ms() -> u64 {
 
 fn parse_feed_timestamp(raw: &str) -> Option<u64> {
     let s = raw.trim();
-    if s.is_empty() {
-        return None;
-    }
-
-    // Try ISO 8601 / RFC 3339: e.g. 2026-12-01T08:30:00Z or 2026-12-01T08:30:00+08:00
-    if s.len() >= 10 && s.as_bytes().get(4) == Some(&b'-') && s.as_bytes().get(7) == Some(&b'-') {
-        let year = s[0..4].parse::<i64>().ok()?;
-        let month = s[5..7].parse::<u32>().ok()?;
-        let day = s[8..10].parse::<u32>().ok()?;
-        let (hour, min, sec, tz_offset_sec) = if s.len() >= 19 {
-            let h = s[11..13].parse::<i64>().unwrap_or(0);
-            let m = s[14..16].parse::<i64>().unwrap_or(0);
-            let sec = s[17..19].parse::<i64>().unwrap_or(0);
-            let offset = parse_tz_offset(&s[19..]);
-            (h, m, sec, offset)
-        } else {
-            (0, 0, 0, 0)
-        };
-        return civil_to_unix_ms(year, month, day, hour, min, sec, tz_offset_sec);
-    }
-
-    // Try RFC 2822: e.g. "Mon, 01 Dec 2026 08:30:00 +0000" or "01 Dec 2026 08:30:00 GMT"
-    let after_comma = s.split(',').next_back()?.trim();
-    let parts: Vec<&str> = after_comma.split_whitespace().collect();
-    if parts.len() >= 4 {
-        let day = parts[0].parse::<u32>().ok()?;
-        let month = parse_month_abbr(parts[1])?;
-        let year = parts[2].parse::<i64>().ok()?;
-        let mut hms = parts[3].split(':');
-        let hour = hms.next().and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
-        let min = hms.next().and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
-        let sec = hms.next().and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
-        let offset = parts.get(4).map(|tz| parse_tz_offset(tz)).unwrap_or(0);
-        return civil_to_unix_ms(year, month, day, hour, min, sec, offset);
-    }
-
-    None
-}
-
-fn parse_month_abbr(abbr: &str) -> Option<u32> {
-    match abbr.to_ascii_lowercase().as_str() {
-        "jan" => Some(1),
-        "feb" => Some(2),
-        "mar" => Some(3),
-        "apr" => Some(4),
-        "may" => Some(5),
-        "jun" => Some(6),
-        "jul" => Some(7),
-        "aug" => Some(8),
-        "sep" => Some(9),
-        "oct" => Some(10),
-        "nov" => Some(11),
-        "dec" => Some(12),
-        _ => None,
-    }
-}
-
-fn parse_tz_offset(raw: &str) -> i64 {
-    let trimmed = raw.trim();
-    let idx = trimmed.find(['+', '-', 'Z', 'z']);
-    let Some(pos) = idx else {
-        return 0;
-    };
-    let slice = &trimmed[pos..];
-    if slice.starts_with('Z') || slice.starts_with('z') {
-        return 0;
-    }
-    let sign = if slice.starts_with('-') { -1 } else { 1 };
-    let digits: String = slice[1..].chars().filter(|c| c.is_ascii_digit()).collect();
-    if digits.len() >= 4 {
-        let hh = digits[0..2].parse::<i64>().unwrap_or(0);
-        let mm = digits[2..4].parse::<i64>().unwrap_or(0);
-        sign * (hh * 3600 + mm * 60)
-    } else if digits.len() == 2 {
-        let hh = digits.parse::<i64>().unwrap_or(0);
-        sign * hh * 3600
-    } else {
-        0
-    }
-}
-
-fn civil_to_unix_ms(
-    year: i64,
-    month: u32,
-    day: u32,
-    hour: i64,
-    min: i64,
-    sec: i64,
-    tz_offset_sec: i64,
-) -> Option<u64> {
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
-        return None;
-    }
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = y.div_euclid(400);
-    let yoe = y.rem_euclid(400);
-    let m = month as i64;
-    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + day as i64 - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146097 + doe - 719468;
-    let secs = days * 86400 + hour * 3600 + min * 60 + sec - tz_offset_sec;
-    if secs < 0 {
-        return None;
-    }
-    Some((secs as u64) * 1000)
+    // Some feeds supply an incorrect day of the week. Trust the numeric date.
+    let date = s
+        .split_once(',')
+        .filter(|(day, _)| day.len() == 3)
+        .map_or(s, |(_, date)| date.trim());
+    let ms = DateTime::parse_from_rfc3339(s)
+        .or_else(|_| DateTime::parse_from_rfc2822(date))
+        .map(|dt| dt.timestamp_millis())
+        .or_else(|_| {
+            NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f")
+                .map(|dt| dt.and_utc().timestamp_millis())
+        })
+        .or_else(|_| {
+            NaiveDate::parse_from_str(s, "%Y-%m-%d").map(|d| {
+                d.and_time(chrono::NaiveTime::MIN)
+                    .and_utc()
+                    .timestamp_millis()
+            })
+        })
+        .ok()?;
+    u64::try_from(ms).ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn handles_dates_with_offsets_and_invalid_text() {
+        assert_eq!(
+            parse_feed_timestamp("1970-01-01T08:00:01.250+08:00"),
+            Some(1250)
+        );
+        assert_eq!(
+            parse_feed_timestamp("Thu, 01 Jan 1970 00:00:01 GMT"),
+            Some(1000)
+        );
+        assert_eq!(parse_feed_timestamp("2026-02-30"), None);
+        assert_eq!(parse_feed_timestamp("2026-12-人们"), None);
+        assert_eq!(
+            parse_feed_timestamp("01 Dec 9223372036854775807 08:30:00 +0000"),
+            None
+        );
+    }
 
     fn sample_feed() -> RssFeedConfig {
         RssFeedConfig {
@@ -694,7 +671,10 @@ mod tests {
         assert_eq!(msg.source, "AI Weekly");
         assert!(msg.content.contains("Fast local inference"));
         assert_eq!(
-            msg.metadata.as_ref().and_then(|m| m.get("link")).and_then(|v| v.as_str()),
+            msg.metadata
+                .as_ref()
+                .and_then(|m| m.get("link"))
+                .and_then(|v| v.as_str()),
             Some("https://example.com/post-1")
         );
     }

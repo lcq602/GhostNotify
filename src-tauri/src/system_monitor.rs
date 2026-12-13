@@ -3,9 +3,10 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use sysinfo::{
-    CpuRefreshKind, Gpus, MemoryRefreshKind, ProcessRefreshKind, ProcessesToUpdate, RefreshKind,
-    System, MINIMUM_CPU_UPDATE_INTERVAL,
+    CpuRefreshKind, Gpus, MINIMUM_CPU_UPDATE_INTERVAL, MemoryRefreshKind, ProcessRefreshKind,
+    ProcessesToUpdate, RefreshKind, System,
 };
+use tokio::sync::oneshot;
 
 use crate::models::{AgentProcessInfo, SystemMetrics};
 
@@ -32,12 +33,12 @@ const AGENT_KEYWORDS: &[&str] = &[
 ];
 
 pub struct SystemMonitorHandle {
-    tx: mpsc::Sender<(Vec<String>, mpsc::Sender<SystemMetrics>)>,
+    tx: mpsc::Sender<(Vec<String>, oneshot::Sender<SystemMetrics>)>,
 }
 
 impl SystemMonitorHandle {
     pub fn new() -> Self {
-        let (tx, rx) = mpsc::channel::<(Vec<String>, mpsc::Sender<SystemMetrics>)>();
+        let (tx, rx) = mpsc::channel::<(Vec<String>, oneshot::Sender<SystemMetrics>)>();
 
         thread::Builder::new()
             .name("ghost-system-monitor".to_string())
@@ -65,7 +66,8 @@ impl SystemMonitorHandle {
                 let current_pid = std::process::id();
 
                 while let Ok((registered_agents, reply_tx)) = rx.recv() {
-                    let metrics = collect_metrics(&mut sys, gpus.as_mut(), current_pid, &registered_agents);
+                    let metrics =
+                        collect_metrics(&mut sys, gpus.as_mut(), current_pid, &registered_agents);
                     let _ = reply_tx.send(metrics);
                 }
             })
@@ -74,15 +76,16 @@ impl SystemMonitorHandle {
         Self { tx }
     }
 
-    pub fn snapshot(&self, registered_agents: Vec<String>) -> Result<SystemMetrics, String> {
-        let (reply_tx, reply_rx) = mpsc::channel();
+    pub async fn snapshot(&self, registered_agents: Vec<String>) -> Result<SystemMetrics, String> {
+        let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
             .send((registered_agents, reply_tx))
             .map_err(|e| format!("system monitor channel closed: {e}"))?;
 
-        reply_rx
-            .recv_timeout(Duration::from_secs(3))
-            .map_err(|e| format!("system monitor timeout: {e}"))
+        tokio::time::timeout(Duration::from_secs(3), reply_rx)
+            .await
+            .map_err(|_| "系统监控读取超时".to_string())?
+            .map_err(|_| "系统监控线程已退出".to_string())
     }
 }
 
